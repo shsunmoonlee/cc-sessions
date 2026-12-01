@@ -27,6 +27,7 @@ import logging.handlers
 import os
 import select
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -1497,6 +1498,9 @@ class Daemon(object):
         self.win_seen = {}  # window id -> (tab ids, current tab id) at the previous poll
         self.quiet_until = {}  # window id -> no sort before this (you just switched or moved tabs)
         self.focus_tab = {}  # window id -> the tab its last focus event selected (quiet stamped)
+        # the tab that has focus now, across windows: (tab id, receipt time, pane guids). Kept
+        # in memory only; leaving it writes one focus event when the visit counts (visit_focus)
+        self.visit = None
         self.clock = time.time
         self.sleep = asyncio.sleep
         self.sort_last_pass = 0.0  # start of the last pass (the floor when no window gates)
@@ -1621,9 +1625,9 @@ class Daemon(object):
         return str(self.cfg.get("tab_sort") or "off").strip().lower()
 
     async def sort_tabs(self, focus, force=False):
-        """Keep every window's tabs in cc-tabs' sort order (pinned, needs you, working,
-        the rest by newest activity, non-Claude tabs after), with activity bucketed by
-        tab_sort_bucket_s so the bar only changes when a tab crosses a bucket. sort_loop
+        """Keep every window's tabs in cc-tabs' sort order (tabsort: pinned, needs you, the
+        rest by recency, non-Claude tabs after), where a tab you used counts at the exact
+        time and a turn event as of the start of its tab_sort_bucket_s slot. sort_loop
         runs it after activity when tab_sort is "recent"; force (the tab-sort request) sorts
         once whatever the config, every tab, with no current-tab hold or quiet period.
         Reordering moves tabs without selecting one, so no focus event wakes anything.
@@ -1652,12 +1656,12 @@ class Daemon(object):
         rows = ledger.all_rows(self.conn, "ended_at IS NULL AND state IN (%s)" %
                                ",".join("?" * len(states)), states)
         times = activity.newest_events(self.conn)  # the file half runs in the executor
+        focus_at = activity.focus_times(self.conn)
         doc, err = tabgroups.read(self.cfg)
         if err:
             log.warning("tab sort: %s; sorting with no groups or pins", err)
         live, parked = tab_snapshots.session_index(rows)
         guid_tty = {g: t for t, g in focus["tty_guid"].items()}
-        bucket_s = float(self.cfg.get("tab_sort_bucket_s") or 0)
         wins, complete = [], True
         self.sort_set = {}
         for w in self.app.terminal_windows:
@@ -1681,7 +1685,7 @@ class Daemon(object):
         if not wins:
             return "moved 0 tab(s)", complete
         orders = await self.off(self._tab_orders, [trs for _, _, trs, _ in wins],
-                                times, doc, bucket_s, now)
+                                times, focus_at, doc, now)
         moved = 0
         for (w, tabs, _, cur), order in zip(wins, orders):
             ids = [t.tab_id for t in tabs]
@@ -1732,19 +1736,12 @@ class Daemon(object):
         until = until if until > now else now + SORT_BACKOFF_S
         self.sort_defer = until if self.sort_defer is None else min(self.sort_defer, until)
 
-    def _tab_orders(self, window_tab_rows, times, doc, bucket_s, now):
-        """The blocking half of a sort, one pass for every window (work_reason and the
-        activity fallback read transcripts and ps): executor work, no SQLite. A parked row
-        (evicting, hibernated, resuming) is never Working, whatever its children say."""
-        rows = [r for trs in window_tab_rows for tab in trs for r in tab]
-        activity.fill_transcript_activity(self.cfg, rows, times)
-        facts = Facts(self.cfg, now)
-
-        def work(row):
-            if row.get("state") in PARKED_STATES:
-                return None
-            return activity.work_reason(row, now, self.cfg, facts.analysis, facts.children)
-        return [tabsort.order(trs, times, doc, work, bucket_s) for trs in window_tab_rows]
+    def _tab_orders(self, window_tab_rows, times, focus_at, doc, now):
+        """The blocking half of a sort, one pass for every window (the activity fallback and,
+        with tab_sort_working, the Working test read transcripts): executor work, no SQLite.
+        tabsort.window_plans is also what `cc-tabs sort` runs, so both give one order."""
+        return [order for order, _ in tabsort.window_plans(
+            self.cfg, window_tab_rows, times, focus_at, doc, now, lambda: Facts(self.cfg, now))]
 
     def observe_windows(self, now):
         """Once per sort poll: a window whose current tab changed since the previous poll, or
@@ -1816,6 +1813,110 @@ class Daemon(object):
                 self.sort_wake.set("focus")
                 return w.window_id
         return None
+
+    def _tab_by_id(self, tab_id):
+        get = getattr(self.app, "get_tab_by_id", None)
+        if get is not None:
+            return get(tab_id)
+        for w in self.app.terminal_windows or ():
+            for t in w.tabs:
+                if t.tab_id == tab_id:
+                    return t
+        return None
+
+    def _tab_of_session(self, session):
+        guid = getattr(session, "session_id", None)
+        for w in self.app.terminal_windows or ():
+            for t in w.tabs:
+                if any(s.session_id == guid for s in t.sessions):
+                    return t
+        return None
+
+    def track_visit(self, tab_id, session, now=None):
+        """focus_loop's call into visit_focus: the tab of the update (a pane or window change
+        names a session, whose tab is looked up). A bug here is logged and never keeps the
+        focus handler from waking a tab. -> the tab id of a visit that just started (for
+        visit_settled), None for an event on the tab already visited or no tab."""
+        try:
+            if tab_id is None and session is not None:
+                tab = self._tab_of_session(session)
+                tab_id = tab.tab_id if tab is not None else None
+            if tab_id is not None:
+                if self.visit is not None and self.visit[0] == tab_id:
+                    return None  # the same visit (a pane click, the window became key): no restart
+                self.visit_focus(tab_id, now)
+                return tab_id
+        except Exception:
+            log.exception("focus: visit tracking failed")
+        return None
+
+    def visit_focus(self, tab_id, now=None):
+        """A focus event for tab `tab_id`, at receipt: the global visit moves to it. The
+        visit it ends (another tab) counts as using that tab when it lasted at least
+        tab_sort_focus_dwell_s, or a prompt went to one of its sessions meanwhile; only then
+        is one focus event written for its sessions, at the leave time. Flicking through tabs
+        writes nothing, so it wakes no sort. In memory and O(1) on the notification path; a
+        visit that ends does one small read (and the write when it counts).
+        self.visit = (tab id, dwell start, pane guids or None, receipt): the dwell start moves
+        to when the focus handler returned (visit_settled), the prompt window keeps the
+        receipt. Guids None = a tab not in the app model yet, resolved when it is left.
+        -> the "why" written, or None."""
+        now = self.clock() if now is None else now
+        dwell = self.knob_s("tab_sort_focus_dwell_s", 3, -1.0, 86400.0)
+        prev = self.visit
+        if prev is not None and prev[0] == tab_id:
+            return None
+        self.visit = (tab_id, now, self._tab_guids(tab_id), now)
+        if prev is None or dwell < 0:
+            return None
+        why = "dwell" if now - prev[1] >= dwell else None
+        guids = prev[2] if prev[2] is not None else self._tab_guids(prev[0])
+        try:
+            sids = self._visit_sessions(guids)
+            if why is None and ledger.prompted_since(self.conn, sids, prev[3]):
+                why = "prompt"
+            if why is None or not ledger.add_focus(self.conn, sids, now, why):
+                return None
+        except sqlite3.Error as exc:
+            log.warning("focus: could not record a visit to tab %s: %s", prev[0], exc)
+            return None
+        log.debug("focus: tab %s used (%s, %.1fs): %s", prev[0], why, now - prev[1],
+                  " ".join(s[:8] for s in sids))
+        return why
+
+    def visit_settled(self, tab_id, now=None):
+        """focus_loop, after the focus handler for `tab_id` returned: the visit's dwell counts
+        from now. The handler can take seconds (a tty walk, a wake); counting that time would
+        commit a visit you never made. A later event that already moved the visit is left."""
+        v = self.visit
+        if v is not None and v[0] == tab_id:
+            self.visit = (v[0], self.clock() if now is None else now, v[2], v[3])
+
+    def _tab_guids(self, tab_id):
+        tab = self._tab_by_id(tab_id) if tab_id is not None else None
+        return tuple(s.session_id for s in tab.sessions) if tab is not None else None
+
+    def _visit_sessions(self, guids):
+        """The session ids of a tab's panes, matched as the sort matches them (the live row on
+        the pane's tty, else a parked row bound to its guid). ttys come from tty_cache, never
+        an RPC: the focus handler's snapshot reads a new pane's tty before the visit can end."""
+        if not guids:
+            return []
+        ttys = [t for t in (self.tty_cache.get(g) for g in guids) if t]
+        states = LIVE_STATES + PARKED_STATES
+        where = "ended_at IS NULL AND state IN (%s) AND (iterm_guid IN (%s)" % (
+            ",".join("?" * len(states)), ",".join("?" * len(guids)))
+        args = list(states) + list(guids)
+        if ttys:
+            where += " OR tty IN (%s)" % ",".join("?" * len(ttys))
+            args += ttys
+        live, parked = tab_snapshots.session_index(ledger.all_rows(self.conn, where + ")", args))
+        out = []
+        for g in guids:
+            r = tab_snapshots.pane_row({"guid": g, "tty": self.tty_cache.get(g)}, live, parked)
+            if r and r["session_id"] not in out:
+                out.append(r["session_id"])
+        return out
 
     def on_ledger_write(self, at):
         """LedgerWatch: a write landed in the ledger at `at`; both loops look."""
@@ -2440,6 +2541,14 @@ class Daemon(object):
         ledger.set_focus(self.conn, row["session_id"], guid, now)
         await iterm_call(session.async_send_text(
             "\x15" + resumecmd.command(self.cfg, row["session_id"], row.get("cwd")) + "\r"), "send_text")
+        if tabsort.flag(self.cfg, "tab_sort_wake_counts", True):
+            # waking is a deliberate act: the tab counts as used at the click, no dwell. A
+            # burst of wakes lands those tabs first, newest click first, once the quiet ends.
+            # After the resume is typed and best effort: a busy ledger never costs the wake
+            try:
+                ledger.add_focus(self.conn, [row["session_id"]], now, "wake")
+            except sqlite3.Error as exc:
+                log.warning("focus %s: could not record the wake of %s: %s", tty, row["session_id"][:8], exc)
         await iterm_call(session.async_set_name(await self.resume_title(row)), "set_name")
         log.info("resumed %s on focus (%s)", row["session_id"][:8], tty)
 
@@ -2463,10 +2572,11 @@ class Daemon(object):
             while True:
                 update = await mon.async_get_next_update()
                 try:
-                    s = None
+                    s, tab_id = None, None
                     if update.selected_tab_changed:
-                        self.stamp_focus(update.selected_tab_changed.tab_id)
-                        tab = app.get_tab_by_id(update.selected_tab_changed.tab_id)
+                        tab_id = update.selected_tab_changed.tab_id
+                        self.stamp_focus(tab_id)
+                        tab = app.get_tab_by_id(tab_id)
                         s = tab.current_session if tab else None
                     elif update.active_session_changed:
                         s = app.get_session_by_id(update.active_session_changed.session_id)
@@ -2474,7 +2584,12 @@ class Daemon(object):
                             iterm2.FocusUpdateWindowChanged.Reason.TERMINAL_WINDOW_BECAME_KEY:
                         w = app.get_window_by_id(update.window_changed.window_id)
                         s = w.current_tab.current_session if w and w.current_tab else None
-                    await self.on_focus_change(s)
+                    visited = self.track_visit(tab_id, s)
+                    try:
+                        await self.on_focus_change(s)
+                    finally:
+                        if visited is not None:
+                            self.visit_settled(visited)
                 except ConnectionLost:
                     raise
                 except Exception:

@@ -261,18 +261,27 @@ class FocusStamp(LoopBase):
         self.assertEqual(d.quiet_until["W1"], self.t + 13)
         self.assertEqual(d.sort_due, self.t + 13)
 
-    def test_focus_loop_stamps_before_the_slow_handling(self):
+    def focus_daemon(self):
         self.rows()
         w = self.window("W1", [1, 2, 3], current=0)
 
         class App(tas.App):
             def get_tab_by_id(self, tab_id):
                 found = [t for t in w.tabs if t.tab_id == tab_id]
-                return types.SimpleNamespace(current_session=None) if found else None
+                return types.SimpleNamespace(current_session=None, tab_id=tab_id,
+                                             sessions=found[0].sessions) if found else None
         d = D.Daemon(self.cfg, self.conn, App([w]), None, False)
         d.clock = self.clock
-        updates = [types.SimpleNamespace(selected_tab_changed=types.SimpleNamespace(tab_id="T2"),
-                                         active_session_changed=None, window_changed=None)]
+        # the focus handler's snapshot has read every pane's tty by the time a visit ends
+        d.tty_cache.update({"G%d" % n: "ttys%03d" % n for n in (1, 2, 3)})
+        return d
+
+    def drive_focus(self, d, steps, handler):
+        """focus_loop over tab switches: steps = [(tab id, seconds before it arrives)]."""
+        updates = [(gap, types.SimpleNamespace(selected_tab_changed=types.SimpleNamespace(tab_id=t),
+                                               active_session_changed=None, window_changed=None))
+                   for t, gap in steps]
+        clock = self.clock
 
         class Monitor(object):
             def __init__(self, connection):
@@ -286,21 +295,47 @@ class FocusStamp(LoopBase):
 
             async def async_get_next_update(self):
                 if updates:
-                    return updates.pop(0)
+                    gap, u = updates.pop(0)
+                    clock.now += gap
+                    return u
                 raise D.ConnectionLost("done")
-        seen = []
-
-        async def slow(session):
-            seen.append(d.quiet_until.get("W1"))
-            self.clock.now += 5  # a full snapshot per event
-        d.on_focus_change = slow
+        d.on_focus_change = handler
         fake = types.SimpleNamespace(FocusMonitor=Monitor, FocusUpdateWindowChanged=types.SimpleNamespace(
             Reason=types.SimpleNamespace(TERMINAL_WINDOW_BECAME_KEY=1)))
         with mock.patch.dict(sys.modules, {"iterm2": fake}):
             with self.assertRaises(D.ConnectionLost):
                 arun(d.focus_loop())
-        self.assertEqual(seen, [self.t + 3])
-        self.assertEqual(d.quiet_until["W1"], self.t + 3)
+
+    def focus_rows(self):
+        return [tuple(r) for r in self.conn.execute("SELECT session_id, ts FROM events WHERE event='focus'")]
+
+    def test_focus_loop_stamps_before_the_slow_handling(self):
+        d = self.focus_daemon()
+        seen = []
+
+        async def slow(session):
+            seen.append(d.quiet_until.get("W1"))
+            self.clock.now += 5  # a full snapshot per event
+        # you stay on T2 4 s after its handler returned, on T3 only 2 s
+        self.drive_focus(d, [("T2", 0), ("T3", 4), ("T1", 2)], slow)
+        self.assertEqual(seen[0], self.t + 3)
+        # the loop tracks visits: leaving T2 4 s after its handler returned commits one focus at
+        # the leave time; T3, left 2 s after its 5 s handler, does not (dwell counts from the
+        # handler's return, not the receipt)
+        self.assertEqual(self.focus_rows(), [("s2", self.t + 9)])
+        self.assertEqual(d.visit[0], "T1")
+
+    def test_a_handler_that_raises_still_settles_the_visit(self):
+        d = self.focus_daemon()
+
+        async def fails(session):
+            self.clock.now += 5
+            raise RuntimeError("handler bug")
+        with self.assertLogs("cc-sessions", "ERROR"):
+            self.drive_focus(d, [("T2", 0), ("T3", 2)], fails)
+        # T2's dwell counted from the failed handler's end (t+5): left at t+7, 2 s, not 7
+        self.assertEqual(self.focus_rows(), [])
+        self.assertEqual(d.visit[:2], ("T3", self.t + 12))
 
 
 class RequestLoop(LoopBase):

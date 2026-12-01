@@ -704,8 +704,8 @@ class RecolorIsBestEffort(Base):
 # ------------------------------------------------------------------ B1 activity + order
 
 class ActivityKey(Base):
-    def test_every_activity_event_counts_subagent_stop_included(self):
-        for i, name in enumerate(("UserPromptSubmit", "Stop", "StopFailure", "SubagentStop")):
+    def test_every_turn_event_counts(self):
+        for i, name in enumerate(("UserPromptSubmit", "Stop", "StopFailure")):
             sid = "s%d" % i
             r = self.insert(session_id=sid, started_at=1.0)
             self.event(sid, name, 500.0 + i)
@@ -714,13 +714,15 @@ class ActivityKey(Base):
     def test_newest_of_several_wins(self):
         self.insert(session_id="a")
         self.event("a", "Stop", 100.0)
-        self.event("a", "SubagentStop", 300.0)
-        self.event("a", "UserPromptSubmit", 200.0)
+        self.event("a", "UserPromptSubmit", 300.0)
+        self.event("a", "Stop", 200.0)
         self.assertEqual(activity.newest_events(self.conn)["a"], 300.0)
 
     def test_session_start_and_end_never_count(self):
         r = self.insert(session_id="a", started_at=10.0, resumed_at=None)
-        for name in ("SessionStart", "SessionEnd", "SubagentStart", "Notification"):
+        # dotclaude#261: SubagentStop is not activity either (the away summary fires one
+        # minutes after a Stop); nor is a committed focus, which only the tab sort reads
+        for name in ("SessionStart", "SessionEnd", "SubagentStart", "SubagentStop", "Notification", "focus"):
             self.event("a", name, 900.0)
         ev = activity.newest_events(self.conn)
         self.assertNotIn("a", ev)
@@ -730,7 +732,7 @@ class ActivityKey(Base):
         for event, ts in (("SessionStart", 1000.0), ("UserPromptSubmit", 1001.0), ("SubagentStart", 1002.0),
                           ("SubagentStop", 1003.0), ("SessionEnd", 1004.0)):
             ledger.apply_event(self.conn, event, {"session_id": "h1", "reason": "other"}, None, now=ts)
-        self.assertEqual(activity.newest_events(self.conn)["h1"], 1003.0)
+        self.assertEqual(activity.newest_events(self.conn)["h1"], 1001.0)
 
     def test_waking_a_session_never_makes_it_recent(self):
         r = {"session_id": "x", "started_at": 5.0, "resumed_at": 9.0}
@@ -1085,6 +1087,10 @@ class ToolEnv(Base):
 
 
 class Sort(ToolEnv):
+    def setUp(self):
+        super().setUp()
+        self.cfg["tab_sort_bucket_s"] = 0  # raw times: the small started_at values below order
+
     def do_sort(self, win, dry_run=False):
         doc = tabgroups.load(self.cfg)
         return arun(T.sort_window(self.cfg, self.conn, win, doc, dry_run, self.lines.append))
@@ -1093,6 +1099,7 @@ class Sort(ToolEnv):
         return [t.tab_id for t in win.tabs]
 
     def test_full_order(self):
+        self.cfg["tab_sort_working"] = True
         win = Window([tab(i) for i in range(1, 9)])
         self.hibernated("old", 1, started_at=100.0)
         self.live("idle", 2, started_at=200.0)
@@ -1117,7 +1124,17 @@ class Sort(ToolEnv):
         self.do_sort(win)
         self.assertEqual(self.names(win), ["T2", "T1"])
 
+    def test_full_order_with_no_working_group(self):
+        win = Window([tab(i) for i in range(1, 5)])
+        self.live("idle", 1, started_at=200.0)
+        self.live("work", 2, subagents=1, started_at=30.0)
+        self.live("need", 3, state="waiting", started_at=50.0)
+        self.live("busy", 4, state="busy", started_at=100.0)
+        self.do_sort(win)
+        self.assertEqual(self.names(win), ["T3", "T1", "T4", "T2"])
+
     def test_an_idle_row_with_a_subagent_goes_above_newer_idle_rows(self):
+        self.cfg["tab_sort_working"] = True
         win = Window([tab(1), tab(2)])
         self.live("newer", 1, started_at=900.0)
         self.live("sub", 2, subagents=1, started_at=10.0)
@@ -1125,6 +1142,7 @@ class Sort(ToolEnv):
         self.assertEqual(self.names(win), ["T2", "T1"])
 
     def test_an_idle_row_with_a_monitor_goes_above_newer_idle_rows(self):
+        self.cfg["tab_sort_working"] = True
         win = Window([tab(1), tab(2)])
         t = time.time()
         tool = {"type": "tool_use", "id": "m1", "name": "Monitor", "input": {"command": "tail -f x", "timeout_ms": 3600000}}
@@ -1135,16 +1153,16 @@ class Sort(ToolEnv):
         self.do_sort(win)
         self.assertEqual(self.names(win), ["T2", "T1"])
 
-    def test_subagent_finishing_counts_as_activity(self):
+    def test_subagent_finishing_is_not_activity(self):
         win = Window([tab(1), tab(2)])
         self.live("a", 1, started_at=500.0)
         self.live("b", 2, started_at=100.0)
         self.event("b", "SubagentStop", 900.0)
-        self.do_sort(win)
-        self.assertEqual(self.names(win), ["T2", "T1"])
+        self.assertEqual(self.do_sort(win), 0)
+        self.assertEqual(self.names(win), ["T1", "T2"])
 
     def test_dry_run_prints_and_moves_nothing(self):
-        win = Window([tab(1), tab(2)])
+        win = Window([tab(1), tab(2)], current=None)
         self.live("a", 1, started_at=100.0, title="older")
         self.live("b", 2, started_at=500.0, title="newer")
         self.assertEqual(self.do_sort(win, dry_run=True), 2)
@@ -1480,7 +1498,7 @@ class CloseIdle(ToolEnv):
 
     def test_refuses_recent_activity(self):
         self.row()
-        self.event("h", "SubagentStop", self.now - 86400)
+        self.event("h", "Stop", self.now - 86400)
         self.assertRefused()
 
     def test_days_flag_moves_the_line(self):

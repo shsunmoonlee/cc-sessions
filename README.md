@@ -179,13 +179,27 @@ an unreadable boot time also means restoring. `--auto` waits up to 3 minutes for
 and for an iTerm2 that does not answer yet, without holding up a click. `restore --dismiss` (menu:
 `Dismiss`) waves off the pending snapshot; `--snapshot PATH` still opens it.
 
-**Sort** (`cc-tabs sort`, menu or ⌃⌥⌘S): pinned; needs you (waiting on a prompt); working (anything
-hibernation refuses to touch because work is in flight: busy, subagents, background shells and
-monitors, a working child process); the rest, hibernated and idle mixed, where a group and an
-ungrouped session rank alike by newest activity and a group's members sit together; other tabs
-last, as they were. Activity is the newest prompt, turn end or finished subagent, else the
-session's start or resume. A pinned, waiting or working tab stays in that section even when
-grouped. It does not change the selected tab, so it wakes nothing. `--all` sorts every window.
+**Sort** (`cc-tabs sort`, menu or ⌃⌥⌘S): pinned; needs you (waiting on a prompt); then every
+other Claude tab, hibernated and idle mixed, by when it was last used, where a group and an
+ungrouped session rank alike and a group's members sit together; other tabs last, as they
+were. Last used is the newer of two times. A tab you used counts at the exact time: you left
+it after it had focus for at least `tab_sort_focus_dwell_s` (3 s), or you sent a prompt in it
+meanwhile, or your click woke it from hibernation (`tab_sort_wake_counts`; a burst of wakes
+lands those tabs first, newest click first). Claude's turns (a prompt, a turn end, else the
+transcript's last real record, else the session's start) count as of the start of their
+`tab_sort_bucket_s` slot (10 min), so a tab you used lands ahead of the slot's turn ends and
+Claude finishing turns moves a tab at most once per slot; ties keep the current order. A
+finished subagent, a resume or a plain click does not count. With `tab_sort_working` on, a
+working section (busy, subagents, background shells and monitors; never a child process alone
+and never a session that just started or woke) sits between needs you and the rest. A pinned
+or waiting tab stays in that section even when grouped. It does not change the selected tab,
+so it wakes nothing. `--all` sorts every window. `--dry-run` prints the daemon's order: each
+tab's section, where its time comes from (`focus`, `turn` or `start`) and the current tab held
+in place.
+
+The daemon records a use as a `focus` row in the ledger's `events` table, for every session of
+that tab; only the tab sort reads those rows (no session state, hibernation guard or usage-limit
+hold looks at them). Flicking through tabs records nothing.
 
 With `tab_sort` set to `recent` the daemon keeps that order by itself. It wakes on a write to
 the ledger (kqueue on its `-wal` file), a tab switch, or a deadline it set itself, else every
@@ -274,7 +288,10 @@ path, `CC_SESSIONS_DB` the ledger, `CC_SESSIONS_LOG` the log). A config file tha
 | `iterm_alone_check_s` | 30 | after losing iTerm2, how long before deciding it went down alone |
 | `groups_file` | `cc-sessions-groups.json` beside the ledger | manual groups and pins |
 | `tab_sort` | `off` | `recent`: the daemon keeps tabs in sort order after activity (see Tabs) |
-| `tab_sort_bucket_s` | 600 | tabs swap places by recency only across buckets this wide (0 = raw recency) |
+| `tab_sort_bucket_s` | 600 | a turn event counts as of the start of its slot this wide, so turn ends move a tab at most once per slot (0 = raw time) |
+| `tab_sort_focus_dwell_s` | 3 | a tab you leave counts as used after this much focus, or a prompt during the visit (0 = every focus, negative = never) |
+| `tab_sort_wake_counts` | true | a click that wakes a hibernated tab counts as using it, at once |
+| `tab_sort_working` | false | a working section between needs you and the rest (see Tabs) |
 | `tab_sort_min_interval_s` | 2 | an automatic sort pass at most this often, plus one when a window's quiet period ends (at least 1) |
 | `tab_sort_quiet_s` | 3 | no sort of a window this long after you switch or move tabs in it |
 | `tab_sort_recheck_s` | 600 | an automatic sort this often even with no activity seen |
