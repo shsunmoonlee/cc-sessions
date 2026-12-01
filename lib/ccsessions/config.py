@@ -65,12 +65,21 @@ DEFAULTS = {
     # null = cc-sessions-groups.json beside the ledger
     "groups_file": None,
     # "recent": the daemon keeps every window's tabs in cc-tabs' sort order (pinned, needs
-    # you, working, the rest by newest activity), re-sorting after activity; "off" = never
-    # by itself
+    # you, then the rest by when you or Claude last used them), re-sorting after activity;
+    # "off" = never by itself
     "tab_sort": "off",
-    # tabs swap places by recency only across buckets this many seconds wide, so the
-    # tab bar never dances on every hook event (0 = raw recency)
+    # a turn event (prompt, turn end) counts as of the start of its bucket this many seconds
+    # wide, so Claude finishing turns moves a tab at most once per bucket (0 = raw time). A
+    # tab you used counts at the exact time, so it lands ahead of the bucket's turn ends
     "tab_sort_bucket_s": 600,
+    # a Working group (busy, subagents, background tasks) between needs you and the rest.
+    # Off: those tabs sort by recency with the rest, so a turn starting moves nothing
+    "tab_sort_working": False,
+    # a tab you leave counts as used when it had focus at least this long, or you sent a
+    # prompt in it meanwhile (0 = every focus counts, negative = a visit never counts)
+    "tab_sort_focus_dwell_s": 3,
+    # a click that wakes a hibernated tab counts as using it, at once
+    "tab_sort_wake_counts": True,
     # an activity-driven sort pass looks at a window at most this often
     "tab_sort_min_interval_s": 2,
     # a window is not sorted this long after you switch tabs or move a tab in it

@@ -241,6 +241,23 @@ def limit_hold(conn, sid, now):
         return False
 
 
+def subagent_stop_pairs(conn, sid, agent_id):
+    """Whether a SubagentStop pairs with a recorded SubagentStart, for the event's detail only
+    (`"unpaired":1`); the counter is decremented either way (see apply_event). About half of
+    them have no SubagentStart (dotclaude#261: SubagentStop fires for any query with an agent
+    id, e.g. the away summary). Unpaired means: the stop names an agent, this session's
+    starts are known to name theirs (at least one recorded start carries an agent_id), and
+    no start names this one."""
+    if not agent_id:
+        return True
+    like = '%%"agent_id":%s%%' % json.dumps(agent_id)
+    starts = conn.execute(
+        "SELECT SUM(COALESCE(detail, '') LIKE ?), SUM(COALESCE(detail, '') LIKE '%\"agent_id\":%') "
+        "FROM events WHERE session_id=? AND event='SubagentStart'", (like, sid)).fetchone()
+    matched, named = (starts[0] or 0), (starts[1] or 0)
+    return bool(matched) or not named
+
+
 def _set_state(fields, row, new_state, now):
     if row is None or row.get("state") != new_state:
         fields["state"] = new_state
@@ -344,8 +361,18 @@ def apply_event(conn, event, payload, proc, now=None, projects=None):
             else:
                 _set_state(fields, row, IDLE, now)
         elif event == "SubagentStart":
+            if payload.get("agent_id"):
+                detail["agent_id"] = str(payload["agent_id"])
             fields["subagents"] = (row.get("subagents") or 0) + 1
         elif event == "SubagentStop":
+            if payload.get("agent_id"):
+                detail["agent_id"] = str(payload["agent_id"])
+            if not subagent_stop_pairs(conn, sid, detail.get("agent_id")):
+                detail["unpaired"] = 1  # data only: the counter below is not gated on it
+            # always one off, clamped: SubagentStop fires for any query with an agent id, not
+            # only Agent-tool launches, and an unpaired stop also mops up a +1 that leaked (a
+            # start from before agent ids were recorded, a subagent that died on StopFailure
+            # with no SubagentStop). A stuck counter would refuse hibernation until /clear.
             fields["subagents"] = max(0, (row.get("subagents") or 0) - 1)
         elif event == "Notification":
             nt = payload.get("notification_type") or ""
@@ -581,6 +608,35 @@ def set_focus(conn, sid, guid, now=None):
     with tx(conn):
         conn.execute("UPDATE sessions SET iterm_guid=?, last_focus_at=? WHERE session_id=?",
                      (guid, now, sid))
+
+
+# a tab you used (the daemon's committed focus, see Daemon.visit_focus): a row in events
+# that no hook writes, read only by the tab sort (activity.focus_times). Every other reader
+# of events names the hook events it wants, so this one changes no state, guard or replay.
+FOCUS_EVENT = "focus"
+
+
+def add_focus(conn, sids, ts, why):
+    """One FOCUS_EVENT row per session of a tab you used, at `ts`; `why`: "dwell", "prompt"
+    or "wake". One transaction (one ledger write, so one sort wake). -> rows written."""
+    sids = [s for s in sids if s]
+    if not sids:
+        return 0
+    with tx(conn):
+        for sid in sids:
+            add_event(conn, sid, FOCUS_EVENT, {"why": why}, ts)
+    return len(sids)
+
+
+def prompted_since(conn, sids, since):
+    """True when one of `sids` recorded a UserPromptSubmit at or after `since` (events_ts
+    narrows the read to that window, so a short visit costs one small query)."""
+    sids = [s for s in sids if s]
+    if not sids:
+        return False
+    marks = ",".join("?" * len(sids))
+    return conn.execute("SELECT 1 FROM events WHERE ts >= ? AND event='UserPromptSubmit' AND "
+                        "session_id IN (%s) LIMIT 1" % marks, [since] + sids).fetchone() is not None
 
 
 def stamp_visible(conn, tty_guid, now=None):

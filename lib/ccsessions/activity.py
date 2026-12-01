@@ -9,9 +9,11 @@ import time
 from . import BUSY, HIBERNATED, IDLE, LIVE_STATES, WAITING, ledger, pending, procs
 from . import tabs as tabfile
 
-# A subagent finishing counts: it did the work. SessionStart and SessionEnd do not: a tab
-# opened or torn down says nothing about the session being used.
-ACTIVITY_EVENTS = ("UserPromptSubmit", "Stop", "StopFailure", "SubagentStop")
+# A turn starting or ending. SessionStart and SessionEnd do not count: a tab opened or torn
+# down says nothing about the session being used. SubagentStop does not either (dotclaude#261):
+# about half have no SubagentStart, and the away summary fires one minutes after a Stop, so it
+# moved finished tabs; the turn's own Stop already covers a subagent's work.
+ACTIVITY_EVENTS = ("UserPromptSubmit", "Stop", "StopFailure")
 # user records nobody typed
 NOT_TYPED_PREFIXES = ("<task-notification", "<system-reminder", "<local-command", "<command-", "<ide_", "Caveat:",
                       "This session is being continued", "WorktreeCreate hook failed")
@@ -128,6 +130,14 @@ def newest_events(conn, session_id=None):
         sql += " AND session_id=?"
         args.append(session_id)
     return {r[0]: r[1] for r in conn.execute(sql + " GROUP BY session_id", args) if r[0]}
+
+
+def focus_times(conn):
+    """{session id: time of its newest committed focus} (ledger.FOCUS_EVENT, written by the
+    daemon when you used a tab), one grouped query. Only the tab sort reads it."""
+    return {r[0]: r[1] for r in conn.execute(
+        "SELECT session_id, MAX(ts) FROM events WHERE event=? GROUP BY session_id",
+        (ledger.FOCUS_EVENT,)) if r[0]}
 
 
 def _timestamp(text):
@@ -262,8 +272,9 @@ def tab_info(rows, events, group_of, pinned_of, work_fn):
 
 
 def sort_order(infos):
-    """Indexes of `infos` (tab_info dicts) in tab order: pinned, needs you, working, then the
-    rest, where a group and an ungrouped session rank alike by newest activity and a group's
+    """Indexes of `infos` (tab_info dicts) in tab order: pinned, needs you, working (empty
+    unless the caller's work_fn names work; the tab sort's does only with tab_sort_working),
+    then the rest, where a group and an ungrouped session rank alike by newest activity and a group's
     members sit together, then non-Claude tabs as they were."""
     def by(bucket):
         return [i for i, t in enumerate(infos) if t["bucket"] == bucket]

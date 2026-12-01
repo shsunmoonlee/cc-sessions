@@ -553,12 +553,21 @@ class Signature(SortBase):
         w = Window("W1", [tab(1), tab(2), tab(3)])
         self.poll(self.daemon([w]))
         self.assertEqual(ids(w)[0], "T3")
-        # the same row idle with that child is Working and leads
+        # the same row idle with that child: a child process never makes a tab Working, with
+        # tab_sort_working off (the default) or on
         with ledger.tx(self.conn):
             self.conn.execute("UPDATE sessions SET state='idle' WHERE session_id='s1'")
-        w2 = Window("W2", [tab(1), tab(2), tab(3)])
-        self.poll(self.daemon([w2]))
-        self.assertEqual(ids(w2)[0], "T1")
+        for working in (False, True):
+            self.cfg["tab_sort_working"] = working
+            w2 = Window("W2", [tab(1), tab(2), tab(3)])
+            self.poll(self.daemon([w2]))
+            self.assertEqual(ids(w2)[0], "T3", working)
+        # with it on, a subagent still makes the row Working and lead
+        with ledger.tx(self.conn):
+            self.conn.execute("UPDATE sessions SET subagents=1 WHERE session_id='s1'")
+        w3 = Window("W3", [tab(1), tab(2), tab(3)])
+        self.poll(self.daemon([w3]))
+        self.assertEqual(ids(w3)[0], "T1")
 
 
 class SortLoop(SortBase):

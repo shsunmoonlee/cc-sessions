@@ -2,7 +2,7 @@
 """cc-tabs: find, sort, close, group and pin the iTerm2 tabs of Claude Code sessions. Nothing
 here runs by itself; every command acts when asked and never moves or closes a tab otherwise.
 
-  cc-tabs sort [--all] [--dry-run]          pinned, needs you, working, the rest, other tabs
+  cc-tabs sort [--all] [--dry-run]          pinned, needs you, the rest by recency, other tabs
   cc-tabs find [--json]                     every resumable session, newest first
   cc-tabs open <session_id>                 select its tab, or wake it in a new one
   cc-tabs close-idle [--days 7] [--dry-run] [--json] [--only ID,ID]
@@ -35,7 +35,7 @@ if _LIB and _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
 from ccsessions import (HIBERNATED, LIVE_STATES, PARKED_STATES, activity, cli, config, ledger,  # noqa: E402
-                        procs, restore, tabgroups)
+                        procs, restore, tabgroups, tabsort)
 from ccsessions import tabs as tabfile  # noqa: E402
 
 REEXEC_ENV = "CC_TABS_REEXEC"
@@ -180,34 +180,46 @@ def group_colors(doc):
 
 # ------------------------------------------------------------------ sort
 
+def recency_text(info):
+    """When a dry run's tab counts from and why: "focus 14:02:31" (you used it), "turn 13:50"
+    (its slot start), "start ..." (no turn on record), "-" for a non-Claude tab."""
+    if not info.get("source"):
+        return "-"
+    fmt = "%H:%M:%S" if info["source"] == "focus" else "%m-%d %H:%M"
+    return "%s %s" % (info["source"], time.strftime(fmt, time.localtime(info["activity"] or 0)))
+
+
 async def sort_window(cfg, conn, win, doc, dry_run=False, out=print, now=None):
-    """Reorder one window. Reordering moves tabs, it does not select one (rpc reorder_tabs has no
-    selection in it), so no focus event wakes anything. -> how many tabs changed position."""
+    """Reorder one window, in the daemon's order (tabsort.window_plans with the same ledger
+    reads: turn events, committed focus, transcripts, tab_sort_bucket_s, tab_sort_working).
+    A dry run prints what the daemon would show, so it keeps the current tab in place as the
+    daemon does; a real sort moves every tab, like the menu's Sort. Reordering moves tabs, it
+    does not select one (rpc reorder_tabs has no selection in it), so no focus event wakes
+    anything. -> how many tabs changed position."""
     now = time.time() if now is None else now
     tabs = await window_tabs(win)
     panes = [p for t in tabs for p in t["panes"]]
     rows = open_rows(conn)
     matched = tabfile.match_panes(panes, rows, memo_running())
-    events = activity.activity_times(conn, cfg, rows)
-    facts = activity.Facts(cfg, now)
-
-    def work(row):
-        return activity.work_reason(row, now, cfg, facts.analysis, facts.children)
-
-    infos = []
     for t in tabs:
         t["rows"] = [matched[p["guid"]] for p in t["panes"] if matched.get(p["guid"])]
-        infos.append(activity.tab_info(t["rows"], events, lambda s: tabgroups.group_of(doc, s),
-                                       lambda s: tabgroups.is_pinned(doc, s), work))
-    order = activity.sort_order(infos)
+    events, focus_at = activity.newest_events(conn), activity.focus_times(conn)
+    [(order, infos)] = tabsort.window_plans(cfg, [[t["rows"] for t in tabs]], events, focus_at, doc, now,
+                                            lambda: activity.Facts(cfg, now))
+    cur = getattr(win, "current_tab", None)
+    held = next((i for i, t in enumerate(tabs) if cur is not None and t["tab"].tab_id == cur.tab_id), None)
+    if dry_run:
+        order = tabsort.hold_current(order, held)
     moved = sum(1 for pos, i in enumerate(order) if pos != i)
     if dry_run:
         for pos, i in enumerate(order):
             rows, info = tabs[i]["rows"], infos[i]
             title = activity.display_title(rows[0])[:60] if rows else "(no session)"
             group = " [%s]" % info["group"] if info["group"] else ""
-            out("%3d %s %-9s %s%s" % (pos + 1, "*" if pos != i else " ", activity.BUCKET_NAMES[info["bucket"]],
-                                      title, group))
+            here = " (current, held)" if i == held else ""
+            out("%3d %s %-9s %-20s %s%s%s" % (pos + 1, "*" if pos != i else " ",
+                                              activity.BUCKET_NAMES[info["bucket"]], recency_text(info),
+                                              title, group, here))
         return moved
     if moved:
         await win.async_set_tabs([tabs[i]["tab"] for i in order])
@@ -542,7 +554,7 @@ def build_parser():
     ap = argparse.ArgumentParser(prog="cc-tabs", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
-    p = sub.add_parser("sort", help="order tabs: pinned, needs you, working, the rest, other tabs")
+    p = sub.add_parser("sort", help="order tabs: pinned, needs you, the rest by recency, other tabs")
     p.add_argument("--all", action="store_true", help="every window, not just the current one")
     p.add_argument("--dry-run", "-n", action="store_true", help="print the order, move nothing")
     p = sub.add_parser("find", help="every resumable session, newest first")
