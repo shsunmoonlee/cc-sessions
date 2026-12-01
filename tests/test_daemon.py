@@ -428,7 +428,7 @@ class Lifecycle(TempEnv):
         now = time.time()
         self.insert(session_id="a", state="resuming", state_since=now - 200)
         self.insert(session_id="b", state="resuming", state_since=now - 30)
-        self.assertEqual(D.expire_resuming(self.conn, self.cfg, now), 1)
+        self.assertEqual(D.expire_resuming(self.conn, self.cfg, now), [("a", "hibernated")])
         self.assertEqual(ledger.state_of(self.conn, "a"), "hibernated")
         self.assertEqual(ledger.state_of(self.conn, "b"), "resuming")
 

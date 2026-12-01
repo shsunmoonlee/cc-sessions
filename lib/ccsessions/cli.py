@@ -3,6 +3,7 @@ Claude Code hook event, so it imports only what it needs and never fails the hoo
 import json
 import os
 import re
+import signal
 import sys
 import time
 
@@ -45,8 +46,49 @@ def find_proc(start_pid=None):
             "interactive": procs.is_interactive_command(info["command"])}
 
 
+class HookTimeout(BaseException):
+    """SIGTERM reached the hook: Claude Code kills a hook that outlives its timeout. A
+    BaseException, so no `except Exception` on the way (config.load has one) can swallow it."""
+
+
+def _on_sigterm(signum, frame):
+    # one shot: the failure path that this raise lands in must run to the end, and a second
+    # SIGTERM there would escape it. SIG_IGN, not SIG_DFL: the marker is the whole point.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise HookTimeout("SIGTERM (hook timeout?)")
+
+
+def _install_sigterm():
+    """Route a SIGTERM into hook_main's failure path so a killed hook still leaves its
+    marker and log line. -> the previous handler, or None when it could not be installed
+    (not the main thread)."""
+    try:
+        return signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        return None
+
+
+def _restore_sigterm(prev):
+    if prev is None:
+        return
+    try:
+        signal.signal(signal.SIGTERM, prev)
+    except (ValueError, OSError, TypeError):
+        pass
+
+
 def hook_main(event, stdin=None, proc_finder=None, now=None):
-    """Apply one hook event to the ledger. Always returns 0 and prints nothing."""
+    """Apply one hook event to the ledger. Always returns 0 and prints nothing. A SIGTERM
+    while it runs (Claude Code's hook timeout) raises HookTimeout into the same failure
+    path as any other error, so the marker and the log line are written."""
+    prev = _install_sigterm()
+    try:
+        return _hook_main(event, stdin, proc_finder, now)
+    finally:
+        _restore_sigterm(prev)
+
+
+def _hook_main(event, stdin, proc_finder, now):
     cfg = sid = None
     try:
         cfg = config.load()
@@ -72,6 +114,10 @@ def hook_main(event, stdin=None, proc_finder=None, now=None):
             except OSError:
                 pass
     except BaseException as exc:  # noqa: B902 - a hook must never fail Claude Code
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
         log_line(cfg, "%s %s failed: %s: %s" % (event, (sid or "?")[:8], type(exc).__name__, exc))
         try:
             m = marker_path(cfg, sid) if cfg else None
