@@ -1083,19 +1083,34 @@ def startup_ledger(conn, cfg, now=None, probes=None):
 
 def expire_resuming(conn, cfg, now=None, probes=None):
     """R10: a resuming row with no SessionStart after resume_timeout_s. With probes, a row
-    whose (cc-resume-claimed) identity is alive becomes idle; unknown is left alone."""
+    whose (cc-resume-claimed) identity is alive becomes idle; unknown is left alone. An alive
+    one was resumed even though its SessionStart never landed, so it gets resumed_at = now as
+    SessionStart(resume) would have stamped it: without it the resume cooldown never applies
+    and the idle pass hibernates a tab the owner just woke. -> [(session_id, new_state)]."""
     now = time.time() if now is None else now
     cutoff = now - float(cfg["resume_timeout_s"])
-    n = 0
+    out = []
     for r in ledger.all_rows(conn, "state=? AND state_since < ?", (RESUMING, cutoff)):
         st = _as_state(probes.get(r["session_id"], procs.GONE)) if probes is not None else procs.GONE
         if st == procs.UNKNOWN:
             continue
         with ledger.tx(conn):
-            conn.execute("UPDATE sessions SET state=?, state_since=? WHERE session_id=? AND state=?",
-                         (IDLE if st == procs.ALIVE else HIBERNATED, now, r["session_id"], RESUMING))
-        n += 1
-    return n
+            if st == procs.ALIVE:
+                cur = conn.execute("UPDATE sessions SET state=?, state_since=?, resumed_at=? "
+                                   "WHERE session_id=? AND state=?",
+                                   (IDLE, now, now, r["session_id"], RESUMING))
+            else:
+                cur = conn.execute("UPDATE sessions SET state=?, state_since=? WHERE session_id=? "
+                                   "AND state=?", (HIBERNATED, now, r["session_id"], RESUMING))
+        if cur.rowcount:
+            out.append((r["session_id"], IDLE if st == procs.ALIVE else HIBERNATED))
+    return out
+
+
+def expired_summary(expired):
+    """The tick's log line for expire_resuming's result: each session and where it went."""
+    return "%d resuming row(s) timed out: %s" % (
+        len(expired), ", ".join("%s -> %s" % (sid[:8], st) for sid, st in expired))
 
 
 def probe_rows(rows):
@@ -2097,9 +2112,9 @@ class Daemon(object):
             for sid, old, new in reconcile(self.conn, probes, now,
                                            min_age_s=float(self.cfg["term_grace_s"]) + 60):
                 log.info("reconcile: %s %s -> %s", sid[:8], old, new)
-            n = expire_resuming(self.conn, self.cfg, now, probes)
-            if n:
-                log.info("%d resuming row(s) timed out", n)
+            expired = expire_resuming(self.conn, self.cfg, now, probes)
+            if expired:
+                log.info("%s", expired_summary(expired))
         if not self.dry_run:
             try:
                 self.evictor.sweep_hooks(now)
@@ -2420,6 +2435,9 @@ class Daemon(object):
         if not ledger.begin_resume(self.conn, row["session_id"], now):
             log.info("focus %s: %s is already resuming", tty, row["session_id"][:8])
             return
+        # the owner just looked at this session: the live branch above stamps it, the wake
+        # must too, or the idle pass sees a focus days old once the resume lands
+        ledger.set_focus(self.conn, row["session_id"], guid, now)
         await iterm_call(session.async_send_text(
             "\x15" + resumecmd.command(self.cfg, row["session_id"], row.get("cwd")) + "\r"), "send_text")
         await iterm_call(session.async_set_name(await self.resume_title(row)), "set_name")

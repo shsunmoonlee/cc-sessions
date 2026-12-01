@@ -31,7 +31,11 @@ DEFAULTS = {
     # `caffeinate` is deliberately NOT here: Claude Code runs it while a turn is busy.
     # Hook runners (bash ~/.claude/hooks/*.sh, plugin `/bin/sh -c export PATH=` launchers)
     # are always helpers; a Bash-tool/Monitor shell (shell-snapshots) is always work.
-    "helper_patterns": ["mcp", "npm exec ", "/.bin/", "-mcp"],
+    # Language servers Claude Code's LSP tool starts live as long as the session and are no
+    # work either; matched by their binary names, which no ordinary command contains.
+    "helper_patterns": ["mcp", "npm exec ", "/.bin/", "-mcp",
+                        "sourcekit-lsp", "typescript-language-server", "pyright-langserver",
+                        "gopls", "rust-analyzer", "clangd", "vscode-json-language-server"],
     # a non-durable recurring CronCreate job keeps the session this many hours after creation
     "cron_recurring_block_h": 24,
     "on_evict": None,

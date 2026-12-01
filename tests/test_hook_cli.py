@@ -1,9 +1,11 @@
 import io
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import time
 
 from helpers import REPO, TempEnv
 
@@ -66,6 +68,42 @@ class HookCli(TempEnv):
         self.assertEqual(cli.hook_main("Stop", payload(), lambda: dict(PROC)), 0)
         self.assertFalse(os.path.exists(marker))
         del cfg
+
+    def test_B3_sigterm_during_hook_writes_marker_and_log_line(self):
+        # Claude Code SIGTERMs a hook that outlives its timeout: the kill must leave the
+        # same marker and log line as any other failure, and the hook still returns 0
+        prev = signal.getsignal(signal.SIGTERM)
+        marker = cli.marker_path(self.cfg, "abc-1")
+
+        def slow_finder():
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)  # the handler interrupts this; never reached in full
+            return dict(PROC)
+
+        t0 = time.time()
+        self.assertEqual(cli.hook_main("SessionStart", payload(source="resume"), slow_finder), 0)
+        self.assertLess(time.time() - t0, 4)
+        self.assertTrue(os.path.exists(marker))
+        with open(marker) as fh:
+            self.assertIn("SessionStart", fh.read())
+        with open(os.path.join(self.tmp, "cc-sessions.log")) as fh:
+            self.assertIn("SessionStart abc-1 failed: HookTimeout", fh.read())
+        self.assertIsNone(ledger.get(self.conn, "abc-1"))
+        # the handler is the hook's only: the caller's one is back
+        self.assertIs(signal.getsignal(signal.SIGTERM), prev)
+        # the next good hook clears the marker as before
+        self.assertEqual(cli.hook_main("Stop", payload(), lambda: dict(PROC)), 0)
+        self.assertFalse(os.path.exists(marker))
+
+    def test_B3_handler_is_one_shot(self):
+        prev = cli._install_sigterm()
+        try:
+            with self.assertRaises(cli.HookTimeout):
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        finally:
+            cli._restore_sigterm(prev)
 
     def test_marker_rejects_unsafe_sid(self):
         self.assertIsNone(cli.marker_path(self.cfg, "../../etc"))
