@@ -42,8 +42,9 @@ def find_proc(start_pid=None):
     info = procs.proc_info(pid)
     if not info:
         return None
-    return {"pid": pid, "tty": info["tty"], "pid_start": info["pid_start"],
-            "interactive": procs.is_interactive_command(info["command"])}
+    argv = procs.proc_argv(pid)
+    interactive = procs.is_interactive_argv(argv) if argv else procs.is_interactive_command(info["command"])
+    return {"pid": pid, "tty": info["tty"], "pid_start": info["pid_start"], "interactive": interactive}
 
 
 class HookTimeout(BaseException):
