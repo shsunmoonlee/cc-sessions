@@ -379,7 +379,7 @@ def target_window(app, guid):
 
 async def new_in_app(app, line, guid):
     """Open a tab at the end of the spawner's window, type `line`, put the selection back.
-    -> (tty, guid) of the new tab's session; None when there is no window."""
+    -> the new tab's iTerm2 session; None when there is no window."""
     win = target_window(app, guid)
     if win is None:
         return None
@@ -388,69 +388,94 @@ async def new_in_app(app, line, guid):
     s = tab.current_session or tab.sessions[0]
     await s.async_send_text(line + "\r")
     if before is not None and before.tab_id != tab.tab_id:
-        await before.async_select(order_window_front=False)
-    return await pane_tty(s), s.session_id
+        try:
+            await before.async_select(order_window_front=False)
+        except Exception:
+            pass  # the session is started: an error here must not invite a retry that starts it twice
+    return s
 
 
-async def wait_for_row(conn, tty, since, timeout=NEW_WAIT_S, step=0.5, clock=time.time):
-    """The ledger row a new claude on `tty` writes at SessionStart, None after `timeout`."""
-    end = clock() + timeout
-    while tty:
-        rows = ledger.all_rows(conn, "tty=? AND started_at>=? ORDER BY started_at DESC", (tty, since - 2))
-        if rows:
-            return rows[0]
+async def wait_for_row(conn, session, since, timeout=None, step=0.5, clock=time.time):
+    """-> (the ledger row a new claude in `session` writes at SessionStart, or None after
+    `timeout` (default NEW_WAIT_S); its tty). The tty is asked again each round: a fresh tab may
+    not have one yet."""
+    end = clock() + (NEW_WAIT_S if timeout is None else timeout)
+    tty = None
+    while True:
+        tty = tty or await pane_tty(session)
+        if tty:
+            rows = ledger.all_rows(conn, "tty=? AND started_at>=? ORDER BY started_at DESC", (tty, since - 2))
+            if rows:
+                return rows[0], tty
         if clock() >= end:
-            return None
+            return None, tty
         await asyncio.sleep(step)
+
+
+def has_control(text):
+    """A character the line editor acts on (TAB completes, ^C cancels) instead of typing it."""
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)
+
+
+def new_refusal(name, root, prompt_file, prompt):
+    """Why this session cannot be started by typing one line, None when it can."""
+    if not name:
+        return "the session name is empty"
+    for what, text in (("the session name", name), ("the directory", root), ("the prompt file path", prompt_file or "")):
+        if has_control(text):
+            return "%s has a control character" % what
+    if prompt is not None:
+        if not prompt.strip():
+            return "the prompt is empty"
+        if prompt.startswith("-"):
+            return "the prompt starts with '-', which claude would read as an option: start it with a word"
     return None
 
 
 def cmd_new(cfg, conn, a):
     name = a.name.strip()
-    if not name:
-        print("cc-tabs: the session name is empty", file=sys.stderr)
-        return 2
     cwd = os.path.abspath(os.path.expanduser(a.cwd or os.getcwd()))
     if not os.path.isdir(cwd):
         print("cc-tabs: no such directory: %s" % cwd, file=sys.stderr)
         return 2
-    if not iterm_running():
-        print("cc-tabs: iTerm2 is not running", file=sys.stderr)
-        return 1
-    prompt_file = None
+    prompt_file, prompt = None, a.prompt
     if a.prompt_file:
         prompt_file = os.path.abspath(os.path.expanduser(a.prompt_file))
         try:
             with open(prompt_file) as fh:
-                empty = not fh.read().strip()
+                prompt = fh.read()
         except OSError as exc:
             print("cc-tabs: cannot read the prompt file: %s" % exc, file=sys.stderr)
             return 2
-        if empty:
-            print("cc-tabs: the prompt file is empty: %s" % prompt_file, file=sys.stderr)
-            return 2
-    elif a.prompt is not None:
-        if not a.prompt.strip():
-            print("cc-tabs: the prompt is empty", file=sys.stderr)
-            return 2
-        prompt_file = save_prompt(cfg, a.prompt)
     root = repo_root(cwd)
+    why = new_refusal(name, root, prompt_file, prompt)
+    if why:
+        print("cc-tabs: %s" % why, file=sys.stderr)
+        return 2
+    if not iterm_running():
+        print("cc-tabs: iTerm2 is not running", file=sys.stderr)
+        return 1
+    if prompt is not None and not prompt_file:
+        prompt_file = save_prompt(cfg, prompt)
     line = new_line(root, name, prompt_file)
     since = time.time()
 
     async def in_app(app):
-        made = await new_in_app(app, line, spawner_guid())
-        if made is None:
+        s = await new_in_app(app, line, spawner_guid())
+        if s is None:
             print("cc-tabs: no iTerm2 window to open a tab in", file=sys.stderr)
             return 1
-        tty, guid = made
-        row = None if a.no_wait else await wait_for_row(conn, tty, since)
+        if a.no_wait:
+            print("typed `claude -n %s` into a new tab (%s)" % (shlex.quote(name), root))
+            return 0
+        row, tty = await wait_for_row(conn, s, since)
         if row:
             print("started %s \"%s\" in %s (%s)" % (row["session_id"], name, tty, root))
-        else:
-            print("typed `claude -n %s` into a new tab (%s, %s); `cc-sessions status` shows the "
-                  "session once it starts" % (shlex.quote(name), tty or "tty unknown", root))
-        return 0
+            return 0
+        print("cc-tabs: typed `claude -n %s` into a new tab (%s, %s) but saw no session start within "
+              "%gs: look at that tab before starting it again" % (shlex.quote(name), tty or "tty unknown",
+                                                                   root, NEW_WAIT_S), file=sys.stderr)
+        return 3
     return with_app(cfg, in_app)
 
 

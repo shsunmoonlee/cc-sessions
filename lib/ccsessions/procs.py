@@ -276,9 +276,9 @@ def lstart_comm(pid):
 NON_INTERACTIVE_FLAGS = ("-p", "--print", "--sdk-url")
 
 
-def _interactive_args(toks):
+def _interactive_args(toks, exact=False):
     for i, tok in enumerate(toks):
-        if tok == "--":
+        if exact and tok == "--":
             break
         name, _, val = tok.partition("=")
         if name in NON_INTERACTIVE_FLAGS:
@@ -302,7 +302,7 @@ def is_interactive_command(cmd):
 def is_interactive_argv(argv):
     """is_interactive_command over an exact argv: a prompt is one argument, so a ' -p ' in its
     text is never read as --print."""
-    return _interactive_args(list(argv or [])[1:])
+    return _interactive_args(list(argv or [])[1:], exact=True)
 
 
 def parse_procargs2(buf):

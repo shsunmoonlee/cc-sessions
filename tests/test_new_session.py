@@ -1,7 +1,8 @@
 """A session started with a prompt is interactive (exact argv, not ps text), and `cc-tabs new`
 opens one the way a person would: a new tab in the spawner's window, `claude -n` typed there."""
 import asyncio
-import json
+import contextlib
+import io
 import os
 import stat
 import struct
@@ -46,6 +47,7 @@ class Argv(unittest.TestCase):
     def test_prompt_text_is_never_a_flag(self):
         self.assertTrue(procs.is_interactive_argv(["claude", "-n", "Stripe tax", PROMPT, "--worktree"]))
         self.assertTrue(procs.is_interactive_argv(["claude", "--", "-p"]))
+        self.assertFalse(procs.is_interactive_command("claude a -- b -p"))
         self.assertTrue(procs.is_interactive_argv(["claude"]))
         self.assertTrue(procs.is_interactive_argv(None))
         self.assertFalse(procs.is_interactive_argv(["claude", "-p", "hello"]))
@@ -73,6 +75,14 @@ class Argv(unittest.TestCase):
                 self.assertFalse(cli.find_proc(1)["interactive"])
             with mock.patch.object(procs, "proc_argv", return_value=["claude", "-p", "x"]):
                 self.assertFalse(cli.find_proc(1)["interactive"])
+        # ps text that already says interactive is trusted: no extra sysctl on the hook's path
+        plain = dict(info, command="claude --resume abc")
+        with mock.patch.object(procs, "find_claude", return_value=74001), \
+                mock.patch.object(procs, "ps_tree", return_value={}), \
+                mock.patch.object(procs, "proc_info", return_value=plain), \
+                mock.patch.object(procs, "proc_argv") as argv:
+            self.assertTrue(cli.find_proc(1)["interactive"])
+            argv.assert_not_called()
 
 
 class Line(unittest.TestCase):
@@ -107,6 +117,19 @@ class Line(unittest.TestCase):
             raise OSError("no git")
         self.assertEqual(T.repo_root("/x", run=boom), "/x")
 
+    def test_refusals(self):
+        ok = T.new_refusal("Stripe tax", "/r", "/r/p.txt", PROMPT)
+        self.assertIsNone(ok)
+        self.assertIsNone(T.new_refusal("x", "/r", None, None))
+        self.assertIn("empty", T.new_refusal("", "/r", None, None))
+        self.assertIn("control", T.new_refusal("a\tb", "/r", None, None))
+        self.assertIn("control", T.new_refusal("a", "/r\x03", None, None))
+        self.assertIn("control", T.new_refusal("a", "/r", "/p\n.txt", "hi"))
+        self.assertIn("empty", T.new_refusal("a", "/r", None, " \n"))
+        self.assertIn("'-'", T.new_refusal("a", "/r", None, "- step one"))
+        self.assertIn("'-'", T.new_refusal("a", "/r", None, "---\nfront: matter\n---\n"))
+        self.assertIsNone(T.new_refusal("a", "/r", None, " - indented is a word to claude"))
+
     def test_spawner_guid(self):
         self.assertEqual(T.spawner_guid({"ITERM_SESSION_ID": "w1t107p0:ABC-1"}), "ABC-1")
         self.assertIsNone(T.spawner_guid({}))
@@ -130,8 +153,10 @@ class FakeTab(object):
         self.current_session = sessions[0]
 
     async def async_select(self, order_window_front=True):
-        self.win.selected = self
         self.win.select_calls.append((self.tab_id, order_window_front))
+        if self.win.select_error:
+            raise self.win.select_error
+        self.win.selected = self
 
 
 class FakeWindow(object):
@@ -139,13 +164,15 @@ class FakeWindow(object):
         self.tabs = [FakeTab("t-%s" % g, [FakeSession(g)], self) for g in guids]
         self.selected = self.tabs[current] if self.tabs else None
         self.select_calls = []
+        self.select_error = None
+        self.new_tty = "/dev/ttys200"
 
     @property
     def current_tab(self):
         return self.selected
 
     async def async_create_tab(self):
-        t = FakeTab("t-new%d" % len(self.tabs), [FakeSession("NEW%d" % len(self.tabs), "/dev/ttys200")], self)
+        t = FakeTab("t-new%d" % len(self.tabs), [FakeSession("NEW%d" % len(self.tabs), self.new_tty)], self)
         self.tabs.append(t)
         self.selected = t
         return t
@@ -167,12 +194,18 @@ class NewTab(unittest.TestCase):
         self.assertIs(T.target_window(app, "ME"), mine)
         self.assertIs(T.target_window(app, "nope"), front)
         self.assertIs(T.target_window(app, None), front)
-        tty, guid = arun(T.new_in_app(app, "cd /r && claude -n x", "ME"))
-        self.assertEqual((tty, guid), ("ttys200", "NEW3"))
+        s = arun(T.new_in_app(app, "cd /r && claude -n x", "ME"))
+        self.assertEqual(s.session_id, "NEW3")
         self.assertEqual(mine.tabs[-1].sessions[0].sent, ["cd /r && claude -n x\r"])
         self.assertEqual(mine.selected.tab_id, "t-ME")
         self.assertEqual(mine.select_calls, [("t-ME", False)])
         self.assertEqual(len(front.tabs), 1)
+
+    def test_a_failed_reselect_still_reports_the_started_session(self):
+        mine = FakeWindow(["ME"])
+        mine.select_error = RuntimeError("iTerm2 said no")
+        s = arun(T.new_in_app(FakeApp([mine]), "line", "ME"))
+        self.assertEqual(s.sent, ["line\r"])
 
     def test_no_window(self):
         self.assertIsNone(arun(T.new_in_app(FakeApp([]), "x", None)))
@@ -195,12 +228,72 @@ class PromptsAndWait(TempEnv):
 
     def test_wait_finds_the_new_row_on_the_tty(self):
         now = time.time()
+        s = FakeSession("NEW", "/dev/ttys200")
         self._row("old-on-tty", "ttys200", now - 3600)
         self._row("other-tty", "ttys201", now)
-        self.assertIsNone(arun(T.wait_for_row(self.conn, "ttys200", now, timeout=0, step=0)))
+        self.assertEqual(arun(T.wait_for_row(self.conn, s, now, timeout=0, step=0)), (None, "ttys200"))
         self._row("new-one", "ttys200", now + 1)
-        self.assertEqual(arun(T.wait_for_row(self.conn, "ttys200", now, timeout=0, step=0))["session_id"], "new-one")
-        self.assertIsNone(arun(T.wait_for_row(self.conn, None, now, timeout=0, step=0)))
+        row, tty = arun(T.wait_for_row(self.conn, s, now, timeout=0, step=0))
+        self.assertEqual((row["session_id"], tty), ("new-one", "ttys200"))
+
+    def test_wait_asks_for_a_late_tty_again(self):
+        now = time.time()
+        self._row("new-one", "ttys200", now + 1)
+        s = FakeSession("NEW", None)
+        ticks = iter(range(100))
+
+        async def late():
+            s.tty = "/dev/ttys200"
+        orig = T.asyncio.sleep
+
+        async def sleep(step):
+            await late()
+            await orig(0)
+        with mock.patch.object(T.asyncio, "sleep", sleep):
+            row, tty = arun(T.wait_for_row(self.conn, s, now, timeout=5, step=0, clock=lambda: next(ticks)))
+        self.assertEqual((row["session_id"], tty), ("new-one", "ttys200"))
+        self.assertEqual(arun(T.wait_for_row(self.conn, FakeSession("X", None), now, timeout=0, step=0)), (None, None))
+
+    def _run_new(self, app, argv, env):
+        out, err = io.StringIO(), io.StringIO()
+        a = T.build_parser().parse_args(["new"] + argv)
+        with mock.patch.object(T, "iterm_running", return_value=True), \
+                mock.patch.object(T, "with_app", lambda cfg, fn: arun(fn(app))), \
+                mock.patch.dict(os.environ, env), \
+                mock.patch.object(T, "NEW_WAIT_S", 0), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = T.cmd_new(self.cfg, self.conn, a)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_cmd_new_end_to_end_with_fake_iterm(self):
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        pf = os.path.join(self.tmp, "brief.txt")
+        with open(pf, "w") as fh:
+            fh.write(PROMPT)
+        front, mine = FakeWindow(["A"]), FakeWindow(["B", "ME"], current=1)
+        self._row("sid-new", "ttys200", time.time() + 1)
+        rc, out, err = self._run_new(FakeApp([front, mine]), ["Stripe tax", "--prompt-file", pf, "--cwd", repo],
+                                     {"ITERM_SESSION_ID": "w1t1p0:ME"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn('started sid-new "Stripe tax" in ttys200', out)
+        sent = mine.tabs[-1].sessions[0].sent
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith("cd %s && claude -n 'Stripe tax' \"$(cat " % os.path.realpath(repo))
+                        or sent[0].startswith("cd %s && claude -n 'Stripe tax' \"$(cat " % repo), sent[0])
+        self.assertEqual(len(front.tabs), 1)
+        self.assertEqual(mine.selected.tab_id, "t-ME")
+
+    def test_cmd_new_refuses_before_opening_a_tab_and_reports_no_start(self):
+        mine = FakeWindow(["ME"])
+        rc, _, err = self._run_new(FakeApp([mine]), ["x", "--prompt", "- step one", "--cwd", self.tmp], {})
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(mine.tabs), 1)
+        mine.new_tty = "/dev/ttys999"
+        rc, _, err = self._run_new(FakeApp([mine]), ["x", "--prompt", "hello", "--cwd", self.tmp], {})
+        self.assertEqual(rc, 3)
+        self.assertIn("saw no session start", err)
 
 
 if __name__ == "__main__":
