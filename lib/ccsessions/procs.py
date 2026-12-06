@@ -276,12 +276,10 @@ def lstart_comm(pid):
 NON_INTERACTIVE_FLAGS = ("-p", "--print", "--sdk-url")
 
 
-def is_interactive_command(cmd):
-    """False for headless runs: -p/--print, --sdk-url, or stream-json input/output."""
-    if not cmd:
-        return True
-    toks = cmd.split()[1:]
+def _interactive_args(toks, exact=False):
     for i, tok in enumerate(toks):
+        if exact and tok == "--":
+            break
         name, _, val = tok.partition("=")
         if name in NON_INTERACTIVE_FLAGS:
             return False
@@ -290,6 +288,69 @@ def is_interactive_command(cmd):
             if v == "stream-json":
                 return False
     return True
+
+
+def is_interactive_command(cmd):
+    """False for headless runs: -p/--print, --sdk-url, or stream-json input/output. `cmd` is
+    ps text, where a prompt argument's words look like flags: the fallback when
+    is_interactive_argv cannot be used."""
+    if not cmd:
+        return True
+    return _interactive_args(cmd.split()[1:])
+
+
+def is_interactive_argv(argv):
+    """is_interactive_command over an exact argv: a prompt is one argument, so a ' -p ' in its
+    text is never read as --print."""
+    return _interactive_args(list(argv or [])[1:], exact=True)
+
+
+def parse_procargs2(buf):
+    """sysctl KERN_PROCARGS2 bytes -> argv list, None when malformed. Layout: native int argc,
+    the exec path, NUL padding, then argc NUL-terminated arguments (the environment follows)."""
+    n = struct.calcsize("i")
+    if len(buf) < n:
+        return None
+    argc = struct.unpack("i", buf[:n])[0]
+    i = buf.find(b"\0", n)
+    if argc < 1 or i < 0:
+        return None
+    while i < len(buf) and buf[i] == 0:
+        i += 1
+    argv = []
+    while len(argv) < argc:
+        j = buf.find(b"\0", i)
+        if j < 0:
+            return None
+        argv.append(buf[i:j].decode("utf-8", "replace"))
+        i = j + 1
+    return argv
+
+
+def proc_argv(pid):
+    """The exact argv of a running pid from the kernel (macOS KERN_PROCARGS2), one element per
+    argument. None when it cannot be read: another user's process, a gone pid, not macOS."""
+    try:
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        sysctl = libc.sysctl
+        sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                           ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        sysctl.restype = ctypes.c_int
+        argmax = ctypes.c_int(0)
+        size = ctypes.c_size_t(ctypes.sizeof(argmax))
+        mib = (ctypes.c_int * 2)(1, 8)  # CTL_KERN, KERN_ARGMAX
+        if sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) != 0 or argmax.value <= 0:
+            return None
+        buf = ctypes.create_string_buffer(argmax.value)
+        size = ctypes.c_size_t(argmax.value)
+        mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN, KERN_PROCARGS2
+        if sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        return parse_procargs2(buf.raw[:size.value])
+    except Exception:
+        return None
 
 
 def pid_exists(pid):

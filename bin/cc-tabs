@@ -5,6 +5,8 @@ here runs by itself; every command acts when asked and never moves or closes a t
   cc-tabs sort [--all] [--dry-run]          pinned, needs you, the rest by recency, other tabs
   cc-tabs find [--json]                     every resumable session, newest first
   cc-tabs open <session_id>                 select its tab, or wake it in a new one
+  cc-tabs new <name> [--prompt-file F | --prompt TEXT] [--cwd DIR]
+                                            start a session in a new tab, as if typed there
   cc-tabs close-idle [--days 7] [--dry-run] [--json] [--only ID,ID]
                                             close tabs of long-hibernated sessions
   cc-tabs group add <name> [--session ID]   also: remove, rename, delete, color, list
@@ -17,8 +19,10 @@ import argparse
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -310,6 +314,171 @@ def cmd_open(cfg, conn, a):
     return cli._request(cfg, "wake", sid) if rc == 3 else rc
 
 
+# ------------------------------------------------------------------ new
+
+NEW_PROMPT_KEEP_S = 7 * 86400
+NEW_WAIT_S = 20.0
+
+
+def repo_root(cwd, run=subprocess.run):
+    """The main checkout of the git repo holding `cwd` (from a worktree too), else `cwd`: the
+    place you would type `claude` yourself, where the shell's `claude` makes its own worktree."""
+    try:
+        r = run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return cwd
+    common = r.stdout.strip() if r.returncode == 0 else ""
+    if common and os.path.basename(common) == ".git":
+        return os.path.dirname(common)
+    return cwd
+
+
+def new_line(root, name, prompt_file):
+    """The one line typed into the new tab: what you would type there yourself. The prompt is
+    read from its file by the shell, so its text never passes through this line's quoting."""
+    line = "cd %s && claude -n %s" % (shlex.quote(root), shlex.quote(name))
+    if prompt_file:
+        line += ' "$(cat %s)"' % shlex.quote(prompt_file)
+    return line
+
+
+def save_prompt(cfg, text, now=None):
+    """--prompt text -> a 0600 file in <state>/new-prompts; files older than 7 days are swept."""
+    d = os.path.join(config.db_dir(cfg), "new-prompts")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    now = time.time() if now is None else now
+    for f in os.listdir(d):
+        p = os.path.join(d, f)
+        try:
+            if now - os.path.getmtime(p) > NEW_PROMPT_KEEP_S:
+                os.unlink(p)
+        except OSError:
+            pass
+    fd, path = tempfile.mkstemp(dir=d, prefix=time.strftime("%Y%m%d-%H%M%S-", time.localtime(now)),
+                                suffix=".txt")
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    return path
+
+
+def spawner_guid(env=None):
+    """The iTerm2 session this command runs in ($ITERM_SESSION_ID is "w0t0p0:GUID"), or None."""
+    v = (os.environ if env is None else env).get("ITERM_SESSION_ID") or ""
+    return v.split(":", 1)[1] if ":" in v else None
+
+
+def target_window(app, guid):
+    """The window holding the spawning session's tab, else the current window."""
+    if guid:
+        for w in app.terminal_windows:
+            if any(s.session_id == guid for t in w.tabs for s in t.sessions):
+                return w
+    return app.current_terminal_window
+
+
+async def new_in_app(app, line, guid):
+    """Open a tab at the end of the spawner's window, type `line`, put the selection back.
+    -> the new tab's iTerm2 session; None when there is no window."""
+    win = target_window(app, guid)
+    if win is None:
+        return None
+    before = win.current_tab
+    tab = await win.async_create_tab()
+    s = tab.current_session or tab.sessions[0]
+    await s.async_send_text(line + "\r")
+    if before is not None and before.tab_id != tab.tab_id:
+        try:
+            await before.async_select(order_window_front=False)
+        except Exception:
+            pass  # the session is started: an error here must not invite a retry that starts it twice
+    return s
+
+
+async def wait_for_row(conn, session, since, timeout=None, step=0.5, clock=time.time):
+    """-> (the ledger row a new claude in `session` writes at SessionStart, or None after
+    `timeout` (default NEW_WAIT_S); its tty). The tty is asked again each round: a fresh tab may
+    not have one yet."""
+    end = clock() + (NEW_WAIT_S if timeout is None else timeout)
+    tty = None
+    while True:
+        tty = tty or await pane_tty(session)
+        if tty:
+            rows = ledger.all_rows(conn, "tty=? AND started_at>=? ORDER BY started_at DESC", (tty, since - 2))
+            if rows:
+                return rows[0], tty
+        if clock() >= end:
+            return None, tty
+        await asyncio.sleep(step)
+
+
+def has_control(text):
+    """A character the line editor acts on (TAB completes, ^C cancels) instead of typing it."""
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)
+
+
+def new_refusal(name, root, prompt_file, prompt):
+    """Why this session cannot be started by typing one line, None when it can."""
+    if not name:
+        return "the session name is empty"
+    for what, text in (("the session name", name), ("the directory", root), ("the prompt file path", prompt_file or "")):
+        if has_control(text):
+            return "%s has a control character" % what
+    if prompt is not None:
+        if not prompt.strip():
+            return "the prompt is empty"
+        if prompt.startswith("-"):
+            return "the prompt starts with '-', which claude would read as an option: start it with a word"
+    return None
+
+
+def cmd_new(cfg, conn, a):
+    name = a.name.strip()
+    cwd = os.path.abspath(os.path.expanduser(a.cwd or os.getcwd()))
+    if not os.path.isdir(cwd):
+        print("cc-tabs: no such directory: %s" % cwd, file=sys.stderr)
+        return 2
+    prompt_file, prompt = None, a.prompt
+    if a.prompt_file:
+        prompt_file = os.path.abspath(os.path.expanduser(a.prompt_file))
+        try:
+            with open(prompt_file) as fh:
+                prompt = fh.read()
+        except OSError as exc:
+            print("cc-tabs: cannot read the prompt file: %s" % exc, file=sys.stderr)
+            return 2
+    root = repo_root(cwd)
+    why = new_refusal(name, root, prompt_file, prompt)
+    if why:
+        print("cc-tabs: %s" % why, file=sys.stderr)
+        return 2
+    if not iterm_running():
+        print("cc-tabs: iTerm2 is not running", file=sys.stderr)
+        return 1
+    if prompt is not None and not prompt_file:
+        prompt_file = save_prompt(cfg, prompt)
+    line = new_line(root, name, prompt_file)
+    since = time.time()
+
+    async def in_app(app):
+        s = await new_in_app(app, line, spawner_guid())
+        if s is None:
+            print("cc-tabs: no iTerm2 window to open a tab in", file=sys.stderr)
+            return 1
+        if a.no_wait:
+            print("typed `claude -n %s` into a new tab (%s)" % (shlex.quote(name), root))
+            return 0
+        row, tty = await wait_for_row(conn, s, since)
+        if row:
+            print("started %s \"%s\" in %s (%s)" % (row["session_id"], name, tty, root))
+            return 0
+        print("cc-tabs: typed `claude -n %s` into a new tab (%s, %s) but saw no session start within "
+              "%gs: look at that tab before starting it again" % (shlex.quote(name), tty or "tty unknown",
+                                                                   root, NEW_WAIT_S), file=sys.stderr)
+        return 3
+    return with_app(cfg, in_app)
+
+
 # ------------------------------------------------------------------ close-idle
 
 def refusal(win, tab, pane, rows, doc, events_fn, days, now):
@@ -561,6 +730,14 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("open", help="select a session's tab, or wake it in a new one")
     p.add_argument("session_id")
+    p = sub.add_parser("new", help="start a session in a new tab of this window, as if typed there")
+    p.add_argument("name", help="the session name (claude -n), shown as its title")
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--prompt-file", metavar="FILE", help="the first prompt, read from FILE")
+    src.add_argument("--prompt", metavar="TEXT", help="the first prompt")
+    p.add_argument("--cwd", metavar="DIR",
+                   help="start in this repo's main checkout (default: the current directory's)")
+    p.add_argument("--no-wait", action="store_true", help="do not wait for the session id")
     p = sub.add_parser("close-idle", help="close tabs of hibernated sessions idle this long")
     p.add_argument("--days", type=float, default=7.0)
     p.add_argument("--dry-run", "-n", action="store_true")
@@ -613,8 +790,8 @@ def main(argv=None):
             return cmd_pin(cfg, conn, a, True)
         if a.cmd == "unpin":
             return cmd_pin(cfg, conn, a, False)
-        return {"sort": cmd_sort, "find": cmd_find, "open": cmd_open, "close-idle": cmd_close_idle,
-                "recolor": cmd_recolor}[a.cmd](cfg, conn, a)
+        return {"sort": cmd_sort, "find": cmd_find, "open": cmd_open, "new": cmd_new,
+                "close-idle": cmd_close_idle, "recolor": cmd_recolor}[a.cmd](cfg, conn, a)
     except tabgroups.GroupsError as exc:
         print("cc-tabs: %s" % exc, file=sys.stderr)
         return 1
