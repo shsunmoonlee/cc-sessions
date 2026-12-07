@@ -129,12 +129,17 @@ def request_result(conn, rid):
     return r[0] if r else None
 
 
-def settled_name(sid, entry, reg_fn, clock, sleep, step, settle=NAME_SETTLE_S):
-    """A resumed claude first registers under its derived name (worktree-xx) and switches to a
-    user-set name (-n, /rename) moments later (seen 2026-12-07: derived at the first read, user a
-    few seconds on). Telling a sender the derived name then sends it to a name that is gone, so
-    a derived name is re-read for up to `settle` seconds."""
-    end = clock() + settle
+def settled_name(sid, entry, reg_fn, clock, sleep, step, settle=NAME_SETTLE_S, woke=True):
+    """A starting claude registers under its derived name (worktree-xx) and switches to a
+    user-set name (-n, /rename) a fraction of a second later (0.05-0.41 s measured 2026-12-07; a
+    peer read landed in that window). Telling a sender the derived name sends it to a name that
+    is gone, so a derived name is re-read until `settle` seconds after the entry's startedAt. An
+    entry without startedAt waits the full `settle` after a wake, not at all when already live."""
+    started = entry.get("startedAt")
+    if isinstance(started, (int, float)):
+        end = min(started / 1000.0 + settle, clock() + settle)
+    else:
+        end = clock() + (settle if woke else 0)
     while entry.get("nameSource") == "derived" and clock() < end:
         sleep(step)
         entry = (reg_fn() or {}).get(sid) or entry
@@ -171,7 +176,7 @@ def find(conn, target, sessions_dir, wake=True, timeout=20.0, step=0.5, clock=ti
     row = ledger.get(conn, sid) or {"session_id": sid}
     title = row.get("title") or sid[:8]
     if sid in reg:
-        return FOUND, reg[sid]["name"], "live", sid, title
+        return FOUND, settled_name(sid, reg[sid], reg_fn, clock, sleep, step, woke=False), "live", sid, title
     if row.get("ended_at") is not None or row.get("state") == ENDED:
         return GONE_FOR_GOOD, None, '%s "%s" has ended; resume it with `claude --resume %s`' % (
             sid[:8], title, sid), sid, title

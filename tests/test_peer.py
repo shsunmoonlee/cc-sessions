@@ -179,6 +179,27 @@ class Find(Base):
         self.assertEqual(self.find("262ac83b", reg_fn=reg)[:2], (peer.FOUND, "parallel-sauteeing-whisper-c2"))
         self.assertGreaterEqual(self.t[0] - started, peer.NAME_SETTLE_S)
 
+    def test_settle_is_bounded_by_the_entrys_start_and_survives_a_torn_read(self):
+        def entry(name, source, started_ms):
+            return {"name": name, "nameSource": source, "startedAt": started_ms}
+        seq = iter([None, {}, {self.sid: entry("peer wake smoke test", "user", 0)}])
+        got = peer.settled_name(self.sid, entry("wt-60", "derived", 0), lambda: next(seq),
+                                self.clock, self.sleep, 0.5)
+        self.assertEqual(got, "peer wake smoke test")
+        self.t[0] = 100.0
+        old = entry("wt-61", "derived", 10_000)  # started 90 s before the fake clock: no wait
+        self.assertEqual(peer.settled_name(self.sid, old, lambda: {}, self.clock, self.sleep, 0.5), "wt-61")
+        self.assertEqual(self.t[0], 100.0)
+        young = entry("wt-62", "derived", 99_000)  # 1 s old: waits at most until 2 s more
+        self.assertEqual(peer.settled_name(self.sid, young, lambda: None, self.clock, self.sleep, 0.5), "wt-62")
+        self.assertLessEqual(self.t[0], 102.5)
+        self.assertGreaterEqual(self.t[0], 102.0)
+
+    def test_an_already_live_derived_session_without_start_time_is_not_delayed(self):
+        self.entry(42, self.sid, "parallel-sauteeing-whisper-c3", source="derived")
+        self.assertEqual(self.find("262ac83b")[:2], (peer.FOUND, "parallel-sauteeing-whisper-c3"))
+        self.assertEqual(self.t[0], 0.0)
+
     def test_which_wake_results_mean_keep_waiting(self):
         for res in ("resumed", "already resuming", "state=resuming", "state=idle",
                     "already running (or identity unknown)"):
