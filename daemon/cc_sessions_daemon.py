@@ -60,6 +60,8 @@ RESUME_DEBOUNCE_S = 20
 RESTORE_SETTLE_S = 60
 # a tab restore just opened may still be starting its shell when its title request comes
 TITLE_RETRY_S = 30
+# `cc-sessions peer` waits under a minute for a wake it queued; older ones are expired, not run
+WAKE_BACKGROUND_TTL_S = 120
 REQUEST_RETRY = object()  # do_request: leave the request queued for the next poll
 SESSION_END_WAIT_S = 5
 TAB_SHELL_WAIT_S = 20
@@ -1197,16 +1199,25 @@ class ItermTabs(object):
         if s is not None:
             await iterm_call(s.async_send_text(text), "send_text")
 
-    async def new_tab(self, text):
+    async def new_tab(self, text, select=True):
+        """select=False (a wake another session asked for) puts the window's selected tab
+        back, so the new tab never lands under the owner's keystrokes."""
         w = self.app.current_terminal_window
+        before = None
         if w is None:
             import iterm2
             w = await iterm_call(iterm2.Window.async_create(self.connection), "create window")
             t = w.current_tab
         else:
+            before = None if select else w.current_tab
             t = await iterm_call(w.async_create_tab(), "create tab")
         # a tab fresh from async_create_tab has no active session id yet: current_session is None
         s = t.current_session or t.sessions[0]
+        if not select and before is not None and before.tab_id != t.tab_id:
+            try:  # before typing: the shorter the new tab stays selected, the fewer stray keys reach it
+                await iterm_call(before.async_select(order_window_front=False), "select tab")
+            except Exception as exc:
+                log.warning("background wake: could not reselect tab %s: %s", before.tab_id, exc)
         await iterm_call(s.async_send_text(text), "send_text")
         return s.session_id
 
@@ -2375,6 +2386,12 @@ class Daemon(object):
             if (req.get("ts") or 0) < self.started_at:
                 return "expired"
             return await self.sort_tabs(await self.snapshot(fresh=True), force=True)
+        if kind == "wake-background":
+            # another session's SendMessage waited at most a minute for this: a wake that runs
+            # later (the daemon was down) is a surprise process nobody is waiting on
+            ts = req.get("ts") or 0
+            if ts < self.started_at or time.time() - ts > WAKE_BACKGROUND_TTL_S:
+                return "expired"
         if kind == "title":  # first: a restore queues one per typed tab, none needs free memory
             row = ledger.get(self.conn, sid)
             return await self.title_tab(row, req.get("ts")) if row else "unknown session"
@@ -2392,9 +2409,9 @@ class Daemon(object):
                     if await one(free) is None:
                         break
             return "evicted %d" % len([d for d in outcomes if d in ("term", "killed")])
-        if kind == "wake":
+        if kind in ("wake", "wake-background"):
             row = ledger.get(self.conn, sid)
-            return await self.wake(row) if row else "unknown session"
+            return await self.wake(row, select=kind == "wake") if row else "unknown session"
         if kind == "wake-all":
             limit = int(self.cfg.get("wake_all_limit", 10))
             rows = ledger.all_rows(self.conn, "state=? AND COALESCE(interactive, 1)<>0 ORDER BY "
@@ -2430,7 +2447,7 @@ class Daemon(object):
         await self.tabs.set_name(guid, name)
         return "titled"
 
-    async def wake(self, row):
+    async def wake(self, row, select=True):
         if row.get("state") != HIBERNATED:
             return "state=%s" % row.get("state")
         if row.get("interactive") == 0:
@@ -2449,7 +2466,7 @@ class Daemon(object):
         if not ledger.begin_resume(self.conn, row["session_id"]):
             return "already resuming"
         if job is None:
-            await self.tabs.new_tab(cmd + "\r")
+            await self.tabs.new_tab(cmd + "\r", select=select)
             return "resumed"
         if not is_shell_job(job):
             ledger.mark_hibernated(self.conn, row["session_id"], only_from=(RESUMING,))
