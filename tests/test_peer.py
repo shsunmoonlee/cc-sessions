@@ -30,10 +30,12 @@ class Base(TempEnv):
         os.makedirs(self.sessions, exist_ok=True)
         self.tree = {1: (0, "launchd")}
 
-    def entry(self, pid, sid, name, comm="claude", updated=1, raw=None):
+    def entry(self, pid, sid, name, comm="claude", updated=1, raw=None, source=None):
+        d = {"pid": pid, "sessionId": sid, "name": name, "updatedAt": updated, "kind": "interactive"}
+        if source:
+            d["nameSource"] = source
         with open(os.path.join(self.sessions, "%d.json" % pid), "w") as fh:
-            fh.write(raw if raw is not None else json.dumps(
-                {"pid": pid, "sessionId": sid, "name": name, "updatedAt": updated, "kind": "interactive"}))
+            fh.write(raw if raw is not None else json.dumps(d))
         self.tree[pid] = (1, comm)
 
     def reg(self):
@@ -152,6 +154,30 @@ class Find(Base):
         self.find("262ac83b", timeout=0)
         self.find("262ac83b", timeout=0)
         self.assertEqual(self.requests(), [("wake-background", self.sid)])
+
+    def test_a_woken_named_session_is_reported_by_its_user_name_not_the_first_derived_one(self):
+        polls = [0]
+
+        def reg():
+            polls[0] += 1
+            if polls[0] == 2:
+                self.entry(40, self.sid, "seunghun-lee-60", source="derived")
+            if polls[0] == 4:
+                self.entry(40, self.sid, "peer wake smoke test", updated=2, source="user")
+            return self.reg()
+        self.assertEqual(self.find("262ac83b", reg_fn=reg)[:3], (peer.FOUND, "peer wake smoke test", "woke"))
+
+    def test_an_unnamed_session_keeps_its_derived_name_after_the_settle_wait(self):
+        polls = [0]
+
+        def reg():
+            polls[0] += 1
+            if polls[0] >= 2:
+                self.entry(41, self.sid, "parallel-sauteeing-whisper-c2", source="derived")
+            return self.reg()
+        started = self.t[0]
+        self.assertEqual(self.find("262ac83b", reg_fn=reg)[:2], (peer.FOUND, "parallel-sauteeing-whisper-c2"))
+        self.assertGreaterEqual(self.t[0] - started, peer.NAME_SETTLE_S)
 
     def test_which_wake_results_mean_keep_waiting(self):
         for res in ("resumed", "already resuming", "state=resuming", "state=idle",

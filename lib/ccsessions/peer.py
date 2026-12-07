@@ -24,6 +24,7 @@ SID = re.compile(r"^[0-9a-f]{8}(-[0-9a-f-]{1,28})?$")
 
 WAKE_KINDS = ("wake", WAKE_KIND)
 WAKE_REUSE_S = 120.0
+NAME_SETTLE_S = 3.0
 
 
 def registry(sessions_dir, tree=None):
@@ -128,6 +129,18 @@ def request_result(conn, rid):
     return r[0] if r else None
 
 
+def settled_name(sid, entry, reg_fn, clock, sleep, step, settle=NAME_SETTLE_S):
+    """A resumed claude first registers under its derived name (worktree-xx) and switches to a
+    user-set name (-n, /rename) moments later (seen 2026-12-07: derived at the first read, user a
+    few seconds on). Telling a sender the derived name then sends it to a name that is gone, so
+    a derived name is re-read for up to `settle` seconds."""
+    end = clock() + settle
+    while entry.get("nameSource") == "derived" and clock() < end:
+        sleep(step)
+        entry = (reg_fn() or {}).get(sid) or entry
+    return entry["name"]
+
+
 def daemon_verdict(conn):
     from . import cli
     return cli.daemon_freshness(conn)[0]
@@ -179,7 +192,7 @@ def find(conn, target, sessions_dir, wake=True, timeout=20.0, step=0.5, clock=ti
             rid = pending_wake(w, sid, clock()) or ledger.add_request(w, WAKE_KIND, sid)
         reg = reg_fn() or {}
         if sid in reg:
-            return FOUND, reg[sid]["name"], "woke", sid, title
+            return FOUND, settled_name(sid, reg[sid], reg_fn, clock, sleep, step), "woke", sid, title
         res = request_result(conn, rid) if rid else None
         if res is not None and not still_waking(res):
             return UNREACHABLE, None, '%s "%s" could not be woken: %s' % (sid[:8], title, res), sid, title
