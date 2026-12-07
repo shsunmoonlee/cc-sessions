@@ -153,6 +153,42 @@ class Find(Base):
         self.find("262ac83b", timeout=0)
         self.assertEqual(self.requests(), [("wake-background", self.sid)])
 
+    def test_which_wake_results_mean_keep_waiting(self):
+        for res in ("resumed", "already resuming", "state=resuming", "state=idle",
+                    "already running (or identity unknown)"):
+            self.assertTrue(peer.still_waking(res), res)
+        for res in ("state=ended", "state=superseded", "non-interactive", "tab is running vim", "expired",
+                    "unknown request kind"):
+            self.assertFalse(peer.still_waking(res), res)
+
+    def test_an_old_queued_wake_is_not_reused(self):
+        self.conn.execute("INSERT INTO requests(ts, kind, session_id) VALUES (?,?,?)",
+                          (self.clock() - peer.WAKE_REUSE_S - 60, "wake-background", self.sid))
+        self.find("262ac83b", timeout=0)
+        self.assertEqual(len(self.requests()), 2)
+
+    def test_a_session_caught_mid_eviction_is_woken_once_it_is_hibernated(self):
+        self.conn.execute("UPDATE sessions SET state='evicting'")
+        polls = [0]
+
+        def reg():
+            polls[0] += 1
+            if polls[0] == 2:
+                self.conn.execute("UPDATE sessions SET state='hibernated'")
+            if polls[0] == 4:
+                self.entry(34, self.sid, "parallel-sauteeing-whisper-c1")
+            return self.reg()
+        self.assertEqual(self.find("262ac83b", reg_fn=reg)[:2], (peer.FOUND, "parallel-sauteeing-whisper-c1"))
+        self.assertEqual(self.requests(), [("wake-background", self.sid)])
+
+    def test_ambiguous_with_a_live_candidate_the_registry_missed_passes(self):
+        self.conn.execute("UPDATE sessions SET launch_cwd='/r/.claude/worktrees/wt', state='idle'")
+        self.insert(session_id="88888888-aaaa-4000-8000-000000000000", title="Old", state="ended",
+                    ended_at=time.time() - 60, launch_cwd="/r/.claude/worktrees/wt")
+        self.assertEqual(self.find("wt-3c")[0], peer.UNKNOWN)
+        self.conn.execute("UPDATE sessions SET state='hibernated' WHERE session_id=?", (self.sid,))
+        self.assertEqual(self.find("wt-3c")[0], peer.AMBIGUOUS)
+
     def test_no_daemon_no_wake_request(self):
         code, _, msg = self.find("262ac83b", verdict_fn=lambda conn: "stale")
         self.assertEqual(code, peer.UNREACHABLE)

@@ -13,7 +13,7 @@ import os
 import re
 import time
 
-from . import ENDED, EVICTING, HIBERNATED, RESUMING, ledger, procs
+from . import ENDED, EVICTING, HIBERNATED, LIVE_STATES, RESUMING, ledger, procs
 
 FOUND, UNKNOWN, UNREACHABLE, GONE_FOR_GOOD, AMBIGUOUS = 0, 2, 3, 4, 5
 WAKE_KIND = "wake-background"
@@ -111,6 +111,8 @@ def pending_wake(conn, sid, now):
 def still_waking(result):
     """A wake request result that means "keep waiting": another sender's wake is in flight, or
     the session already runs and its registry entry is about to appear."""
+    if result in ("state=%s" % ENDED, "state=superseded"):
+        return False
     return result in ("resumed", "already resuming", "dry-run") or result.startswith("state=") \
         or result.startswith("already running")
 
@@ -145,7 +147,11 @@ def find(conn, target, sessions_dir, wake=True, timeout=20.0, step=0.5, clock=ti
     if not sids:
         return UNKNOWN, None, "no session matches %r" % target, None, None
     if len(sids) > 1:
-        rows = [ledger.get(conn, s) or {"session_id": s} for s in sids[:5]]
+        rows = [ledger.get(conn, s) or {"session_id": s} for s in sids]
+        if any(r.get("state") in LIVE_STATES and r["session_id"] not in reg for r in rows):
+            # a live candidate the registry read missed may be the one meant: let SendMessage try
+            return UNKNOWN, None, "%r: a live candidate has no registry entry, left to SendMessage" % target, None, None
+        rows = rows[:5]
         return AMBIGUOUS, None, "%r matches %d sessions by %s: %s. Send to one by its 8-char id." % (
             target, len(sids), how, "; ".join(describe(r, reg) for r in rows)), None, None
     sid = sids[0]
@@ -161,15 +167,16 @@ def find(conn, target, sessions_dir, wake=True, timeout=20.0, step=0.5, clock=ti
             sid[:8], title, row.get("state")), sid, title
     if not wake:
         return UNREACHABLE, None, '%s "%s" is hibernated' % (sid[:8], title), sid, title
-    rid = None
-    if row.get("state") == HIBERNATED:
-        if verdict_fn(conn) == "stale":
-            return UNREACHABLE, None, ('%s "%s" is hibernated and the cc-sessions daemon is not running, so '
-                                       'nothing can wake it (`cc-sessions doctor`)' % (sid[:8], title)), sid, title
-        w = writer() if writer else conn
-        rid = pending_wake(w, sid, clock()) or ledger.add_request(w, WAKE_KIND, sid)
+    if row.get("state") == HIBERNATED and verdict_fn(conn) == "stale":
+        return UNREACHABLE, None, ('%s "%s" is hibernated and the cc-sessions daemon is not running, so '
+                                   'nothing can wake it (`cc-sessions doctor`)' % (sid[:8], title)), sid, title
+    rid, w = None, None
     end = clock() + timeout
     while True:
+        if rid is None and (ledger.get(conn, sid) or {}).get("state") == HIBERNATED:
+            # at once for a hibernated row; for one caught mid-eviction, once the eviction ends
+            w = w or (writer() if writer else conn)
+            rid = pending_wake(w, sid, clock()) or ledger.add_request(w, WAKE_KIND, sid)
         reg = reg_fn() or {}
         if sid in reg:
             return FOUND, reg[sid]["name"], "woke", sid, title
