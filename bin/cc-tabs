@@ -470,6 +470,8 @@ def cmd_new(cfg, conn, a):
             return 0
         row, tty = await wait_for_row(conn, s, since)
         if row:
+            if not row.get("title"):
+                ledger.heal_title(conn, row["session_id"], row.get("title"), name)
             print("started %s \"%s\" in %s (%s)" % (row["session_id"], name, tty, root))
             return 0
         print("cc-tabs: typed `claude -n %s` into a new tab (%s, %s) but saw no session start within "

@@ -1197,17 +1197,26 @@ class ItermTabs(object):
         if s is not None:
             await iterm_call(s.async_send_text(text), "send_text")
 
-    async def new_tab(self, text):
+    async def new_tab(self, text, select=True):
+        """select=False (a wake another session asked for) puts the window's selected tab
+        back, so the new tab never lands under the owner's keystrokes."""
         w = self.app.current_terminal_window
+        before = None
         if w is None:
             import iterm2
             w = await iterm_call(iterm2.Window.async_create(self.connection), "create window")
             t = w.current_tab
         else:
+            before = None if select else w.current_tab
             t = await iterm_call(w.async_create_tab(), "create tab")
         # a tab fresh from async_create_tab has no active session id yet: current_session is None
         s = t.current_session or t.sessions[0]
         await iterm_call(s.async_send_text(text), "send_text")
+        if not select and before is not None and before.tab_id != t.tab_id:
+            try:
+                await iterm_call(before.async_select(order_window_front=False), "select tab")
+            except Exception as exc:
+                log.warning("background wake: could not reselect tab %s: %s", before.tab_id, exc)
         return s.session_id
 
 
@@ -2392,9 +2401,9 @@ class Daemon(object):
                     if await one(free) is None:
                         break
             return "evicted %d" % len([d for d in outcomes if d in ("term", "killed")])
-        if kind == "wake":
+        if kind in ("wake", "wake-background"):
             row = ledger.get(self.conn, sid)
-            return await self.wake(row) if row else "unknown session"
+            return await self.wake(row, select=kind == "wake") if row else "unknown session"
         if kind == "wake-all":
             limit = int(self.cfg.get("wake_all_limit", 10))
             rows = ledger.all_rows(self.conn, "state=? AND COALESCE(interactive, 1)<>0 ORDER BY "
@@ -2430,7 +2439,7 @@ class Daemon(object):
         await self.tabs.set_name(guid, name)
         return "titled"
 
-    async def wake(self, row):
+    async def wake(self, row, select=True):
         if row.get("state") != HIBERNATED:
             return "state=%s" % row.get("state")
         if row.get("interactive") == 0:
@@ -2449,7 +2458,7 @@ class Daemon(object):
         if not ledger.begin_resume(self.conn, row["session_id"]):
             return "already resuming"
         if job is None:
-            await self.tabs.new_tab(cmd + "\r")
+            await self.tabs.new_tab(cmd + "\r", select=select)
             return "resumed"
         if not is_shell_job(job):
             ledger.mark_hibernated(self.conn, row["session_id"], only_from=(RESUMING,))
