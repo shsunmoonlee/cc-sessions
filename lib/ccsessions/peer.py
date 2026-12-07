@@ -22,10 +22,21 @@ DERIVED = re.compile(r"^(.+)-[0-9a-f]{2}$")
 SID = re.compile(r"^[0-9a-f]{8}(-[0-9a-f-]{1,28})?$")
 
 
+WAKE_KINDS = ("wake", WAKE_KIND)
+WAKE_REUSE_S = 120.0
+
+
 def registry(sessions_dir, tree=None):
-    """{session_id: entry} for every running claude that has a messaging name. One ps call:
-    an entry counts only while its pid is a process named claude (a reused pid is not)."""
-    tree = procs.ps_tree() if tree is None else tree
+    """{session_id: entry} for every running claude that has a messaging name, None when the
+    process table cannot be read. One ps call: an entry counts only while its pid is a process
+    named claude (a reused pid is not)."""
+    if tree is None:
+        try:
+            tree = procs.ps_tree()
+        except Exception:
+            return None
+    if not tree:
+        return None
     out = {}
     for p in glob.glob(os.path.join(sessions_dir, "*.json")):
         try:
@@ -59,14 +70,19 @@ def _rows(conn, where, args):
 
 def resolve(conn, target, reg):
     """-> (session ids, how): a live name, an 8-char id or longer id prefix, a title, then a
-    stale derived name (its worktree directory). Several ids = ambiguous."""
+    stale derived name (its worktree directory). Several ids = ambiguous. A name several live
+    sessions share resolves to nothing: SendMessage tells those apart by their [ref] itself.
+    A stale name counts every session ever run in that worktree, ended ones too: the name may
+    have been an ended one's, and waking its surviving sibling would misroute the message."""
     t = strip_ref(target)
     low = t.lower()
     if not t:
         return [], None
     live = [sid for sid, e in reg.items() if str(e.get("name", "")).lower() == low]
-    if live:
+    if len(live) == 1:
         return live, "live name"
+    if live:
+        return [], None
     if SID.match(low):
         rows = ledger.all_rows(conn, "session_id LIKE ? AND COALESCE(interactive, 1)<>0", (low + "%",))
         if rows:
@@ -77,11 +93,26 @@ def resolve(conn, target, reg):
     m = DERIVED.match(t)
     if m:
         base = m.group(1)
-        rows = [r for r in _rows(conn, "1=1", ())
+        rows = [r for r in ledger.all_rows(conn, "COALESCE(interactive, 1)<>0 ORDER BY last_event_at DESC")
                 if os.path.basename((r.get("launch_cwd") or r.get("cwd") or "").rstrip("/")) == base]
         if rows:
             return [r["session_id"] for r in rows], "worktree"
     return [], None
+
+
+def pending_wake(conn, sid, now):
+    """The id of a wake request for `sid` still queued from the last WAKE_REUSE_S, else None:
+    a second sender waits on the first one's wake instead of queuing another."""
+    r = conn.execute("SELECT id FROM requests WHERE session_id=? AND done_at IS NULL AND kind IN (?,?) "
+                     "AND ts>=? ORDER BY id DESC LIMIT 1", (sid,) + WAKE_KINDS + (now - WAKE_REUSE_S,)).fetchone()
+    return r[0] if r else None
+
+
+def still_waking(result):
+    """A wake request result that means "keep waiting": another sender's wake is in flight, or
+    the session already runs and its registry entry is about to appear."""
+    return result in ("resumed", "already resuming", "dry-run") or result.startswith("state=") \
+        or result.startswith("already running")
 
 
 def describe(row, reg):
@@ -95,46 +126,59 @@ def request_result(conn, rid):
     return r[0] if r else None
 
 
+def daemon_verdict(conn):
+    from . import cli
+    return cli.daemon_freshness(conn)[0]
+
+
 def find(conn, target, sessions_dir, wake=True, timeout=20.0, step=0.5, clock=time.time,
-         sleep=time.sleep, reg_fn=None):
-    """-> (exit code, name or None, message). Wakes a hibernated session in the background
-    (no tab is selected) and waits up to `timeout` for its registry entry."""
+         sleep=time.sleep, reg_fn=None, writer=None, verdict_fn=daemon_verdict):
+    """-> (exit code, name or None, message, session id or None, title or None). Wakes a
+    hibernated session in the background (no tab is selected) and waits up to `timeout` for
+    its registry entry. Fails open: anything this cannot judge is UNKNOWN, never UNREACHABLE.
+    `writer()` opens the read-write connection that queues the wake; `conn` may be read-only."""
     reg_fn = reg_fn or (lambda: registry(sessions_dir))
     reg = reg_fn()
+    if reg is None:
+        return UNKNOWN, None, "the process table could not be read", None, None
     sids, how = resolve(conn, target, reg)
     if not sids:
-        return UNKNOWN, None, "no session matches %r" % target
+        return UNKNOWN, None, "no session matches %r" % target, None, None
     if len(sids) > 1:
         rows = [ledger.get(conn, s) or {"session_id": s} for s in sids[:5]]
-        return AMBIGUOUS, None, "%r matches %d sessions by %s: %s" % (
-            target, len(sids), how, "; ".join(describe(r, reg) for r in rows))
+        return AMBIGUOUS, None, "%r matches %d sessions by %s: %s. Send to one by its 8-char id." % (
+            target, len(sids), how, "; ".join(describe(r, reg) for r in rows)), None, None
     sid = sids[0]
-    if sid in reg:
-        return FOUND, reg[sid]["name"], "live"
-    row = ledger.get(conn, sid)
-    if not row:
-        return UNKNOWN, None, "no session matches %r" % target
+    row = ledger.get(conn, sid) or {"session_id": sid}
     title = row.get("title") or sid[:8]
+    if sid in reg:
+        return FOUND, reg[sid]["name"], "live", sid, title
     if row.get("ended_at") is not None or row.get("state") == ENDED:
         return GONE_FOR_GOOD, None, '%s "%s" has ended; resume it with `claude --resume %s`' % (
-            sid[:8], title, sid)
+            sid[:8], title, sid), sid, title
     if row.get("state") not in (HIBERNATED, EVICTING, RESUMING):
-        return UNREACHABLE, None, '%s "%s" is %s but has no messaging entry (an old claude, or it is starting)' % (
-            sid[:8], title, row.get("state"))
+        return UNKNOWN, None, '%s "%s" is %s; no registry entry seen, left to SendMessage' % (
+            sid[:8], title, row.get("state")), sid, title
     if not wake:
-        return UNREACHABLE, None, '%s "%s" is hibernated' % (sid[:8], title)
-    rid = ledger.add_request(conn, WAKE_KIND, sid) if row.get("state") == HIBERNATED else None
+        return UNREACHABLE, None, '%s "%s" is hibernated' % (sid[:8], title), sid, title
+    rid = None
+    if row.get("state") == HIBERNATED:
+        if verdict_fn(conn) == "stale":
+            return UNREACHABLE, None, ('%s "%s" is hibernated and the cc-sessions daemon is not running, so '
+                                       'nothing can wake it (`cc-sessions doctor`)' % (sid[:8], title)), sid, title
+        w = writer() if writer else conn
+        rid = pending_wake(w, sid, clock()) or ledger.add_request(w, WAKE_KIND, sid)
     end = clock() + timeout
     while True:
-        reg = reg_fn()
+        reg = reg_fn() or {}
         if sid in reg:
-            return FOUND, reg[sid]["name"], "woke"
+            return FOUND, reg[sid]["name"], "woke", sid, title
         res = request_result(conn, rid) if rid else None
-        if res is not None and res not in ("resumed", "already resuming", "dry-run"):
-            return UNREACHABLE, None, '%s "%s" could not be woken: %s' % (sid[:8], title, res)
+        if res is not None and not still_waking(res):
+            return UNREACHABLE, None, '%s "%s" could not be woken: %s' % (sid[:8], title, res), sid, title
         if clock() >= end:
             return UNREACHABLE, None, '%s "%s" was asked to wake but is not reachable after %gs' % (
-                sid[:8], title, timeout)
+                sid[:8], title, timeout), sid, title
         sleep(step)
 
 
@@ -145,12 +189,13 @@ def add_arguments(p):
     p.add_argument("--json", action="store_true")
 
 
-def cmd(cfg, conn, a, out=print, err=None):
+def cmd(cfg, conn, a, out=print, err=None, writer=None):
     import sys
     err = err or (lambda m: print(m, file=sys.stderr))
-    code, name, msg = find(conn, a.target, cfg.path("claude_sessions"), wake=not a.no_wake, timeout=a.timeout)
+    code, name, msg, sid, title = find(conn, a.target, cfg.path("claude_sessions"), wake=not a.no_wake,
+                                       timeout=a.timeout, writer=writer)
     if a.json:
-        out(json.dumps({"code": code, "name": name, "message": msg}))
+        out(json.dumps({"code": code, "name": name, "message": msg, "session_id": sid, "title": title}))
     elif name:
         out(name)
         if msg == "woke":

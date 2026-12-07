@@ -245,9 +245,9 @@ def _resolve(conn, target):
 
 
 def cmd(cfg, conn, a):
-    target = a.target or os.environ.get("CLAUDE_SESSION_ID")
+    target = a.target or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID")
     if not target:
-        print("usage: cc-sessions replies <sid|title> (no CLAUDE_SESSION_ID in the environment)",
+        print("usage: cc-sessions replies <sid|title> (no CLAUDE_CODE_SESSION_ID in the environment)",
               file=sys.stderr)
         return 2
     row, sid, err = _resolve(conn, target)

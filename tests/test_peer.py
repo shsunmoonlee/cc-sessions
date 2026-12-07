@@ -28,7 +28,7 @@ class Base(TempEnv):
         super().setUp()
         self.sessions = os.path.join(self.tmp, "sessions")
         os.makedirs(self.sessions, exist_ok=True)
-        self.tree = {}
+        self.tree = {1: (0, "launchd")}
 
     def entry(self, pid, sid, name, comm="claude", updated=1, raw=None):
         with open(os.path.join(self.sessions, "%d.json" % pid), "w") as fh:
@@ -89,10 +89,25 @@ class Resolve(Base):
     def test_two_sessions_in_one_worktree_are_ambiguous(self):
         self.insert(session_id="99999999-aaaa-4000-8000-000000000000", title="Other", state="hibernated",
                     launch_cwd="/r/.claude/worktrees/parallel-sauteeing-whisper")
-        code, name, msg = peer.find(self.conn, "parallel-sauteeing-whisper-77", self.sessions, reg_fn=self.reg)
+        code, name, msg = peer.find(self.conn, "parallel-sauteeing-whisper-77", self.sessions, reg_fn=self.reg)[:3]
         self.assertEqual((code, name), (peer.AMBIGUOUS, None))
         self.assertIn("262ac83b", msg)
         self.assertIn("99999999", msg)
+
+    def test_an_ended_sibling_makes_a_stale_name_ambiguous(self):
+        # the stale name may have been the ended session's: never wake the survivor for it
+        self.insert(session_id="77777777-aaaa-4000-8000-000000000000", title="Old work", state="ended",
+                    ended_at=time.time() - 86400, launch_cwd="/r/.claude/worktrees/purrfect")
+        sids, how = peer.resolve(self.conn, "purrfect-0a", self.reg())
+        self.assertEqual((sorted(s[:8] for s in sids), how), (["647d9639", "77777777"], "worktree"))
+        code, _, msg = peer.find(self.conn, "purrfect-0a", self.sessions, reg_fn=self.reg)[:3]
+        self.assertEqual(code, peer.AMBIGUOUS)
+        self.assertIn("8-char id", msg)
+
+    def test_a_name_two_live_sessions_share_is_left_to_sendmessage(self):
+        self.entry(21, "262ac83b-a9e1-4517-901e-54a1b966f008", "Stripe tax")
+        self.assertEqual(peer.resolve(self.conn, "Stripe tax [fec9f9]", self.reg()), ([], None))
+        self.assertEqual(peer.find(self.conn, "Stripe tax", self.sessions, reg_fn=self.reg)[0], peer.UNKNOWN)
 
 
 class Find(Base):
@@ -112,13 +127,54 @@ class Find(Base):
         return [tuple(r) for r in self.conn.execute("SELECT kind, session_id FROM requests ORDER BY id")]
 
     def find(self, target, **kw):
+        kw.setdefault("verdict_fn", lambda conn: "fresh")
         return peer.find(self.conn, target, self.sessions, clock=self.clock, sleep=self.sleep,
-                         reg_fn=kw.pop("reg_fn", self.reg), **kw)
+                         reg_fn=kw.pop("reg_fn", self.reg), **kw)[:3]
 
     def test_live_session_needs_no_wake(self):
         self.entry(30, self.sid, "parallel-sauteeing-whisper-a4")
         self.assertEqual(self.find("262ac83b")[:2], (peer.FOUND, "parallel-sauteeing-whisper-a4"))
         self.assertEqual(self.requests(), [])
+
+    def test_a_second_sender_waits_on_the_first_wake(self):
+        polls = [0]
+
+        def reg():
+            polls[0] += 1
+            if polls[0] == 2:  # the daemon answered the duplicate while the first wake runs
+                self.conn.execute("UPDATE requests SET done_at=?, result=?", (time.time(), "state=resuming"))
+            if polls[0] == 4:
+                self.entry(33, self.sid, "parallel-sauteeing-whisper-db")
+            return self.reg()
+        self.assertEqual(self.find("262ac83b", reg_fn=reg)[:2], (peer.FOUND, "parallel-sauteeing-whisper-db"))
+
+    def test_a_queued_wake_is_reused_not_repeated(self):
+        self.find("262ac83b", timeout=0)
+        self.find("262ac83b", timeout=0)
+        self.assertEqual(self.requests(), [("wake-background", self.sid)])
+
+    def test_no_daemon_no_wake_request(self):
+        code, _, msg = self.find("262ac83b", verdict_fn=lambda conn: "stale")
+        self.assertEqual(code, peer.UNREACHABLE)
+        self.assertIn("daemon is not running", msg)
+        self.assertEqual(self.requests(), [])
+
+    def test_fails_open_when_it_cannot_see_processes(self):
+        self.assertEqual(self.find("262ac83b", reg_fn=lambda: None)[0], peer.UNKNOWN)
+        self.assertIsNone(peer.registry(self.sessions, tree={}))
+        with mock.patch.object(peer.procs, "ps_tree", side_effect=OSError("ps")):
+            self.assertIsNone(peer.registry(self.sessions))
+        self.assertEqual(self.requests(), [])
+
+    def test_writer_queues_while_conn_stays_read_only(self):
+        opened = []
+
+        def writer():
+            opened.append(1)
+            return self.conn
+        self.find("262ac83b", timeout=0, writer=writer)
+        self.assertEqual(opened, [1])
+        self.assertEqual(len(self.requests()), 1)
 
     def test_hibernated_session_is_woken_in_the_background_and_its_new_name_returned(self):
         polls = [0]
@@ -152,8 +208,8 @@ class Find(Base):
         self.assertEqual(self.requests(), [])
         self.conn.execute("UPDATE sessions SET state='idle'")
         code, _, msg = self.find("262ac83b")
-        self.assertEqual(code, peer.UNREACHABLE)
-        self.assertIn("no messaging entry", msg)
+        self.assertEqual(code, peer.UNKNOWN)
+        self.assertIn("left to SendMessage", msg)
         self.conn.execute("UPDATE sessions SET state='ended', ended_at=?", (time.time(),))
         code, _, msg = self.find(self.sid)
         self.assertEqual(code, peer.GONE_FOR_GOOD)
@@ -172,7 +228,9 @@ class Find(Base):
             self.assertEqual(out, ["parallel-sauteeing-whisper-a4"])
             a.json, out[:] = True, []
             peer.cmd(cfg, self.conn, a, out=out.append, err=err.append)
-            self.assertEqual(json.loads(out[0])["name"], "parallel-sauteeing-whisper-a4")
+            got = json.loads(out[0])
+            self.assertEqual((got["name"], got["session_id"], got["title"]),
+                             ("parallel-sauteeing-whisper-a4", self.sid, "Singapore accountant search on X"))
 
 
 class BackgroundWake(TempEnv):
@@ -243,6 +301,13 @@ class BackgroundWake(TempEnv):
             ledger.mark_hibernated(self.conn, "hib", only_from=("resuming",))
             arun(d.do_request({"id": 2, "kind": "wake", "session_id": "hib", "ts": time.time()}))
             self.assertTrue(opened[1][1])
+            ledger.mark_hibernated(self.conn, "hib", only_from=("resuming",))
+            stale = {"id": 3, "kind": "wake-background", "session_id": "hib"}
+            self.assertEqual(arun(d.do_request(dict(stale, ts=d.started_at - 1))), "expired")
+            d.started_at = time.time() - 3600
+            self.assertEqual(arun(d.do_request(dict(stale, ts=time.time() - D.WAKE_BACKGROUND_TTL_S - 1))),
+                             "expired")
+            self.assertEqual(len(opened), 2)
 
 
 class SpawnTitle(TempEnv):

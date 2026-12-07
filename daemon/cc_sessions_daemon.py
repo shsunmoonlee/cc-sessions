@@ -60,6 +60,8 @@ RESUME_DEBOUNCE_S = 20
 RESTORE_SETTLE_S = 60
 # a tab restore just opened may still be starting its shell when its title request comes
 TITLE_RETRY_S = 30
+# `cc-sessions peer` waits under a minute for a wake it queued; older ones are expired, not run
+WAKE_BACKGROUND_TTL_S = 120
 REQUEST_RETRY = object()  # do_request: leave the request queued for the next poll
 SESSION_END_WAIT_S = 5
 TAB_SHELL_WAIT_S = 20
@@ -1211,12 +1213,12 @@ class ItermTabs(object):
             t = await iterm_call(w.async_create_tab(), "create tab")
         # a tab fresh from async_create_tab has no active session id yet: current_session is None
         s = t.current_session or t.sessions[0]
-        await iterm_call(s.async_send_text(text), "send_text")
         if not select and before is not None and before.tab_id != t.tab_id:
-            try:
+            try:  # before typing: the shorter the new tab stays selected, the fewer stray keys reach it
                 await iterm_call(before.async_select(order_window_front=False), "select tab")
             except Exception as exc:
                 log.warning("background wake: could not reselect tab %s: %s", before.tab_id, exc)
+        await iterm_call(s.async_send_text(text), "send_text")
         return s.session_id
 
 
@@ -2384,6 +2386,12 @@ class Daemon(object):
             if (req.get("ts") or 0) < self.started_at:
                 return "expired"
             return await self.sort_tabs(await self.snapshot(fresh=True), force=True)
+        if kind == "wake-background":
+            # another session's SendMessage waited at most a minute for this: a wake that runs
+            # later (the daemon was down) is a surprise process nobody is waiting on
+            ts = req.get("ts") or 0
+            if ts < self.started_at or time.time() - ts > WAKE_BACKGROUND_TTL_S:
+                return "expired"
         if kind == "title":  # first: a restore queues one per typed tab, none needs free memory
             row = ledger.get(self.conn, sid)
             return await self.title_tab(row, req.get("ts")) if row else "unknown session"

@@ -270,12 +270,14 @@ class Cmd(TempEnv):
         self.assertIn("unledgered", out)
 
     def test_default_target_from_env(self):
-        with mock.patch.dict(os.environ, {"CLAUDE_SESSION_ID": SID}):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": SID}):
+            os.environ.pop("CLAUDE_SESSION_ID", None)
             rc, out, _ = self.run_cmd("--stdout")
         self.assertEqual(rc, 0)
         self.assertIn("Alpha work", out)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CLAUDE_SESSION_ID", None)
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
             self.assertEqual(self.run_cmd("--stdout")[0], 2)
 
     def test_open_runs_md_open_and_ignores_failure(self):

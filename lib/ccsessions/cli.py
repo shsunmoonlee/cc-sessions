@@ -270,7 +270,7 @@ def cmd_wake(cfg, a):
 
 def cmd_peer(cfg, a):
     from . import peer
-    return peer.cmd(cfg, _open(cfg), a)
+    return peer.cmd(cfg, _open(cfg, readonly=True), a, writer=lambda: _open(cfg))
 
 
 def cmd_replies(cfg, a):
