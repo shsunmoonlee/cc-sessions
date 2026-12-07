@@ -176,11 +176,16 @@ class Render(TempEnv):
         h1 = "## 1. short one (%s)" % time.strftime("%Y-%m-%d %H:%M", time.localtime(old))
         self.assertIn(h1, lines)
         self.assertIn("> short one\n> second line\n>\n> third", md)
-        self.assertIn("## Done\nok", md)
+        self.assertIn("#### Done\nok", md)
         h2 = [l for l in lines if l.startswith("## 2. ")][0]
         self.assertTrue(h2.endswith("... (%s)" % time.strftime("%H:%M", time.localtime(now))))
         self.assertLessEqual(len(h2.split(" (")[0]) - len("## 2. "), replies.HEADING_MAX)
         self.assertIn("_(no reply yet)_", md)
+
+    def test_reply_headings_sit_below_the_turn_headings(self):
+        reply = "# Top\n## Sub\n###### Deep\n#hashtag\n```\n# a comment in code\n```\ntext"
+        self.assertEqual(replies.demote(reply),
+                         "### Top\n#### Sub\n###### Deep\n#hashtag\n```\n# a comment in code\n```\ntext")
 
     def test_start_and_total(self):
         ts = [{"prompt": "p", "prompt_at": None, "reply": "r", "reply_at": None}]

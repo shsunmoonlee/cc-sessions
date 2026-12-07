@@ -175,6 +175,23 @@ def _headline(prompt):
     return line if len(line) <= HEADING_MAX else line[:HEADING_MAX - 3].rstrip() + "..."
 
 
+def demote(reply):
+    """Push the reply's own headings two levels down (outside code fences), so the per-turn
+    `## n.` headings stay the page's outline."""
+    out, fence = [], None
+    for line in reply.splitlines():
+        s = line.lstrip()
+        if s.startswith("```") or s.startswith("~~~"):
+            mark = s[:3]
+            fence = None if fence == mark else (fence or mark)
+        elif fence is None and line.startswith("#"):
+            hashes = len(line) - len(line.lstrip("#"))
+            if hashes <= 6 and line[hashes:hashes + 1] in (" ", ""):
+                line = "#" * min(6, hashes + 2) + line[hashes:]
+        out.append(line)
+    return "\n".join(out)
+
+
 def render(turns, title, session_id, start=1, total=None, now=None):
     """Markdown page: title, a count line, then per turn a heading, the prompt as a
     blockquote and the reply verbatim. `start` numbers the first turn (for --last);
@@ -189,7 +206,7 @@ def render(turns, title, session_id, start=1, total=None, now=None):
         lines.append("")
         lines.extend(("> " + l) if l.strip() else ">" for l in t["prompt"].splitlines())
         lines.append("")
-        lines.append(t["reply"] if t.get("reply") else "_(no reply yet)_")
+        lines.append(demote(t["reply"]) if t.get("reply") else "_(no reply yet)_")
         lines.append("")
     return "\n".join(lines)
 

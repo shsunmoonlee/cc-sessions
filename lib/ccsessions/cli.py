@@ -273,6 +273,11 @@ def cmd_peer(cfg, a):
     return peer.cmd(cfg, _open(cfg), a)
 
 
+def cmd_replies(cfg, a):
+    from . import replies
+    return replies.cmd(cfg, _open(cfg, readonly=True), a)
+
+
 def cmd_pending(cfg, a):
     from . import pending
     try:
@@ -694,6 +699,9 @@ def build_parser():
     p = sub.add_parser("peer", help="the live name to message a session by; wakes it if hibernated")
     from . import peer
     peer.add_arguments(p)
+    p = sub.add_parser("replies", help="a markdown page of each prompt and Claude's final reply")
+    from . import replies
+    replies.add_arguments(p)
     p = sub.add_parser("pending", help="background work a transcript still has in flight (JSON)")
     p.add_argument("transcript")
     p = sub.add_parser("holds", help="exit 0 if a session holds PATH, 1 if not, 2 if unknown")
@@ -728,7 +736,8 @@ def build_parser():
 
 
 COMMANDS = {"state": cmd_state, "status": cmd_status, "hibernate": cmd_hibernate,
-            "wake": cmd_wake, "peer": cmd_peer, "pending": cmd_pending, "holds": cmd_holds,
+            "wake": cmd_wake, "peer": cmd_peer, "replies": cmd_replies, "pending": cmd_pending,
+            "holds": cmd_holds,
             "restore": cmd_restore, "tabs": cmd_tabs, "import-legacy": cmd_import_legacy,
             "doctor": cmd_doctor, "reap": cmd_reap}
 
