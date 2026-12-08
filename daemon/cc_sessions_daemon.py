@@ -2046,11 +2046,15 @@ class Daemon(object):
         wait = safety if due is None else min(max(due - now, 0.01), safety)
         why = await wake.wait(wait)
         if why is None:
-            # The clock after the wait as well: a Mac that sleeps mid-wait wakes with the wall clock
-            # past a deadline that was minutes away when the wait began (the 600 s recency slot),
-            # and that pass is the deadline's, not one the event path missed (dotclaude#360).
-            reached = due is not None and (due - now <= safety or self.clock() >= due)
-            why = "deadline" if reached else "safety"
+            # A Mac that sleeps mid-wait wakes with the wall clock past a deadline that was minutes
+            # away when the wait began (the 600 s recency slot): that pass is "resume", neither the
+            # deadline's own nor one the event path missed (dotclaude#360: 11 of 13 safety lines).
+            if due is not None and due - now <= safety:
+                why = "deadline"
+            elif due is not None and self.clock() >= due:
+                why = "resume"
+            else:
+                why = "safety"
             if self.watch is not None:
                 try:
                     self.watch.ensure()

@@ -161,7 +161,8 @@ class SortLoopDeadlines(LoopBase):
             async def wait(self, timeout):
                 clock.now += self.jump if self.jump is not None else timeout
                 return None
-        self.assertEqual(arun(d.wait_wake(Wake(7200), clock.now + 400)), "deadline")  # slept past it
+        self.assertEqual(arun(d.wait_wake(Wake(7200), clock.now + 400)), "resume")    # slept past it
+        self.assertEqual(arun(d.wait_wake(Wake(400), clock.now + 400)), "resume")     # woke exactly at it
         self.assertEqual(arun(d.wait_wake(Wake(None), clock.now + 400)), "safety")    # still ahead
         self.assertEqual(arun(d.wait_wake(Wake(7200), None)), "safety")               # no deadline
         self.assertEqual(arun(d.wait_wake(Wake(None), clock.now + 10)), "deadline")   # within reach
