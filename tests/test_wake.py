@@ -148,6 +148,24 @@ class SortLoopDeadlines(LoopBase):
                                   (140, "incomplete"), (145, "incomplete")])
         self.assertIn((65, "safety", "backoff"), polls)  # the safety poll respects it
 
+    def test_a_deadline_the_mac_slept_through_is_not_called_a_safety_pass(self):
+        # dotclaude#360: 13 'trigger=safety' passes, all moving 0 tabs, mostly overnight
+        d = self.daemon([self.window("W1", [1, 2])])
+        d.clock = self.clock
+        clock = self.clock
+
+        class Wake(object):
+            def __init__(self, jump):
+                self.jump = jump
+
+            async def wait(self, timeout):
+                clock.now += self.jump if self.jump is not None else timeout
+                return None
+        self.assertEqual(arun(d.wait_wake(Wake(7200), clock.now + 400)), "deadline")  # slept past it
+        self.assertEqual(arun(d.wait_wake(Wake(None), clock.now + 400)), "safety")    # still ahead
+        self.assertEqual(arun(d.wait_wake(Wake(7200), None)), "safety")               # no deadline
+        self.assertEqual(arun(d.wait_wake(Wake(None), clock.now + 10)), "deadline")   # within reach
+
     def test_a_safety_pass_is_logged_as_such(self):
         self.rows()
         w = self.window("W1", [1, 2, 3])
