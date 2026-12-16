@@ -3,6 +3,7 @@ import json
 import os
 import time
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from helpers import REPO, TempEnv, load_path, user
 
@@ -26,6 +27,37 @@ class Procs(TempEnv):
         self.assertIsNone(procs.find_claude(300, procs.parse_ps_tree("  300  200 python3\n  200 1 bash\n")))
         deep = "\n".join("%d %d sh" % (i, i - 1) for i in range(20, 10, -1)) + "\n10 1 claude\n"
         self.assertIsNone(procs.find_claude(20, procs.parse_ps_tree(deep), max_steps=6))
+
+    def test_pid_walk_stops_at_the_versioned_native_binary(self):
+        for comm in ("2.1.348", "/opt/u/.local/share/claude/versions/2.1.348"):
+            tree = procs.parse_ps_tree("  300   200 python3\n  200   150 /bin/zsh\n  150   100 %s\n"
+                                       "  100    50 claude\n   50     1 -zsh\n" % comm)
+            self.assertEqual(procs.find_claude(300, tree), 150, comm)
+        for comm in ("/opt/tool/1.2.3", "claude-helper", "node", "2.1", "2.1.348-beta", "versions/x"):
+            self.assertFalse(procs.is_claude_comm(comm), comm)
+            tree = procs.parse_ps_tree("  300   150 python3\n  150   100 %s\n  100    1 claude\n" % comm)
+            self.assertEqual(procs.find_claude(300, tree), 100, comm)
+        self.assertTrue(procs.is_claude_comm("versions/2.1.348"))
+
+    def test_nested_versioned_run_does_not_supersede_its_parent_session(self):
+        from ccsessions import cli
+        tree = procs.parse_ps_tree("  300   200 python3\n  200   150 /bin/zsh\n"
+                                   "  150   100 /opt/u/.local/share/claude/versions/2.1.348\n"
+                                   "  100    50 claude\n   50     1 -zsh\n")
+        infos = {100: {"pid_start": 1000, "tty": "ttys004", "command": "claude --resume parent"},
+                 150: {"pid_start": 2000, "tty": "ttys004",
+                       "command": "/opt/u/.local/share/claude/versions/2.1.348 -p hi"}}
+        with mock.patch.object(procs, "ps_tree", lambda: tree), \
+                mock.patch.object(procs, "proc_info", lambda pid: infos.get(pid)):
+            parent = cli.find_proc(start_pid=100)
+            nested = cli.find_proc(start_pid=300)
+        self.assertEqual((parent["pid"], parent["interactive"]), (100, True))
+        self.assertEqual((nested["pid"], nested["pid_start"], nested["interactive"]), (150, 2000, False))
+        ledger.apply_event(self.conn, "SessionStart", {"session_id": "parent", "source": "startup"}, parent)
+        ledger.apply_event(self.conn, "SessionStart", {"session_id": "nested", "source": "startup"}, nested)
+        p = ledger.get(self.conn, "parent")
+        self.assertEqual((p["state"], p["ended_at"]), ("idle", None))
+        self.assertEqual(ledger.get(self.conn, "nested")["interactive"], 0)
 
     def test_R14_interactive_from_argv(self):
         self.assertTrue(procs.is_interactive_command("claude --resume abc"))

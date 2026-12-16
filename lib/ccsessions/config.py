@@ -95,6 +95,12 @@ DEFAULTS = {
     "ghost_reconcile_s": 600,
     # ... once they have had no hook event for this long
     "ghost_min_age_s": 600,
+    # how often the daemon reopens ended rows a resume claimed whose SessionStart never landed
+    "reopen_reconcile_s": 60,
+    # ... once the resume claim is this old (a slow SessionStart hook can still land)
+    "reopen_min_age_s": 30,
+    # ... and only while that claim is at most this old
+    "reopen_max_age_s": 86400,
     # What gets typed into a tab to resume a session. null = the cc-resume installed
     # next to this package (bin/cc-resume).
     "resume_command": None,
