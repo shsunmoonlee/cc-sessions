@@ -47,7 +47,7 @@ _LIB = _libdir()
 if _LIB and _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
-from ccsessions import (EVICTING, HIBERNATED, IDLE, LIVE_STATES,  # noqa: E402
+from ccsessions import (ENDED, EVICTING, HIBERNATED, IDLE, LIVE_STATES,  # noqa: E402
                         PARKED_STATES, RESUMING, activity, config, ledger, pending, procs,
                         resumecmd, tabgroups, tabsort)
 from ccsessions import tabs as tab_snapshots  # noqa: E402
@@ -1121,6 +1121,16 @@ def probe_rows(rows):
     return {r["session_id"]: procs.identity_probe(r.get("pid"), r.get("pid_start")) for r in rows}
 
 
+def resumed_proc(pid, sid):
+    """{tty, interactive} for pid when its command line has `sid` as a whole argument (cc-resume
+    execs `claude --resume <sid>`), else None (blocking; run it in an executor). Interactive
+    is read as cli.find_proc reads it (procs.interactive_of)."""
+    info = procs.proc_info(pid)
+    if not info or sid not in (info.get("command") or "").split():
+        return None
+    return {"tty": procs.norm_tty(info.get("tty")), "interactive": procs.interactive_of(pid, info["command"])}
+
+
 def backoff_delays(start=5, cap=60):
     d = start
     while True:
@@ -1503,6 +1513,7 @@ class Daemon(object):
         self.tty_full_at = None  # last snapshot that re-read every pane
         self.walking = None  # future of the full walk running now, if any
         self.last_ghosts = 0.0
+        self.last_reopen = 0.0
         # activity-driven tab sort (sort_loop)
         self.sort_sig = None  # signature of the inputs of the last completed pass
         self.sorted_at = {}  # window id -> start of the last pass that sorted it
@@ -2241,6 +2252,7 @@ class Daemon(object):
             except Exception:
                 log.exception("on_evict sweep failed; retried next tick")
         await self.reconcile_ghosts(now)
+        await self.reconcile_reopened(now)
         focus = await self.snapshot()
         await self.write_tab_snapshot(focus, now)
         self.stamp_visibility(focus, now)
@@ -2291,6 +2303,44 @@ class Daemon(object):
         except Exception:
             log.exception("ghost reconcile failed; retried in %ss", every)
         return ended
+
+    async def reconcile_reopened(self, now=None):
+        """Every reopen_reconcile_s: a row left ended (ended_at set) that a resume claimed after
+        it ended, whose SessionStart never reached the ledger (seen 2026-12-16 during a daemon
+        restart), is reopened when its exact process is ALIVE and runs `--resume <sid>`: ended
+        becomes idle, a state a later hook set is kept (ledger.reopen_resumed).
+        Otherwise it stays ended, invisible to the tab sort, hibernation and restore, while
+        the session runs. GONE, UNKNOWN and a command without the sid are left alone. Best
+        effort. -> reopened sids."""
+        now = time.time() if now is None else now
+        every = self.knob_s("reopen_reconcile_s", 60, 0.0, 86400.0)
+        if every <= 0 or now - self.last_reopen < every:
+            return []
+        self.last_reopen = now
+        reopened = []
+        try:
+            rows = ledger.reopen_candidates(self.conn, now, self.knob_s("reopen_min_age_s", 30, 0.0, 3600.0),
+                                            self.knob_s("reopen_max_age_s", 86400, 0.0, 30 * 86400.0))
+            if not rows:
+                return reopened
+            probes = await self.off(probe_rows, rows)
+            for r in rows:
+                sid = r["session_id"]
+                if _as_state(probes.get(sid, procs.UNKNOWN)) != procs.ALIVE:
+                    continue
+                info = await self.off(resumed_proc, r["pid"], sid)
+                if info is None:
+                    continue
+                if self.dry_run:
+                    log.info("DRY RUN would reopen %s: resumed process %s alive", sid[:8], r["pid"])
+                    continue
+                if ledger.reopen_resumed(self.conn, r, info["tty"], info["interactive"], now):
+                    reopened.append(sid)
+                    log.info("reconcile %s: resumed process %s alive, ended -> %s", sid[:8], r["pid"],
+                             IDLE if r["state"] == ENDED else r["state"])
+        except Exception:
+            log.exception("reopen reconcile failed; retried in %ss", every)
+        return reopened
 
     async def idle_pass(self, free):
         """Hibernate sessions in state idle for idle_hibernate_min, whatever the memory: the

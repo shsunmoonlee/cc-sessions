@@ -703,6 +703,71 @@ def end_ghost(conn, row, now=None):
         return cur.rowcount == 1
 
 
+REOPEN_STATES = (ENDED, IDLE, BUSY, WAITING)
+
+
+def reopen_candidates(conn, now, min_age_s, max_age_s):
+    """Rows still marked ended (ended_at set) that a resume claimed after they ended, whose
+    SessionStart never reached the ledger: the rows reconcile_reopened probes. Only
+    SessionStart clears ended_at, so a prompt, Stop or Notification from the resumed session
+    moves such a row to busy, idle or waiting and leaves it ended: those states count too.
+    The claim is the NEWEST 'resuming' event: later than ended_at, at least min_age_s old (a
+    slow SessionStart hook can still land), at most max_age_s old, and no SessionStart at or
+    after it. Superseded and parked rows and rows without a process identity are not
+    candidates. Each row carries `claim_ts`."""
+    q = ",".join("?" * len(REOPEN_STATES))
+    rows = conn.execute(
+        "SELECT * FROM (SELECT sessions.*, (SELECT MAX(r.ts) FROM events r WHERE r.ts >= ? AND "
+        "r.session_id=sessions.session_id AND r.event='resuming') AS claim_ts FROM sessions "
+        "WHERE state IN (%s) AND ended_at IS NOT NULL AND COALESCE(end_reason, '')<>'superseded' "
+        "AND pid IS NOT NULL AND pid_start IS NOT NULL AND session_id IN (SELECT session_id FROM "
+        "events WHERE ts >= ? AND event='resuming')) c WHERE c.claim_ts > c.ended_at AND "
+        "c.claim_ts <= ? AND NOT EXISTS (SELECT 1 FROM events s WHERE s.ts >= c.claim_ts AND "
+        "s.session_id=c.session_id AND s.event='SessionStart') ORDER BY c.session_id" % q,
+        (now - max_age_s,) + REOPEN_STATES + (now - max_age_s, now - min_age_s)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def reopen_resumed(conn, row, tty, interactive, now=None):
+    """A row left ended whose resumed process is alive -> ended_at cleared, as SessionStart
+    would have: an `ended` state becomes idle (state_since now); a live state a hook set since
+    the claim (idle, busy, waiting) is kept and its state_since is not written, so a hook that
+    moved it after the read is not rolled back. Only if the row still has the state, ended_at
+    and process identity it was read with, and no other live row holds that process (an
+    in-app /resume or a resume under a new session id owns it then). The subagent count
+    restarts at the claim, as SessionStart(resume) resets it, and replays the SubagentStart /
+    SubagentStop events recorded since in order, as apply_event counts them. resumed_at = now
+    as SessionStart(resume) would have stamped it: the resume cooldown then keeps a kept idle
+    row, whose state_since and last_focus_at can be old, from being hibernated in the same
+    tick. -> bool."""
+    now = time.time() if now is None else now
+    sid, state = row["session_id"], row.get("state")
+    pid, pid_start = row.get("pid"), row.get("pid_start")
+    new_state = IDLE if state == ENDED else state
+    claim = row.get("claim_ts")
+    with tx(conn):
+        subs = 0
+        if claim is not None:
+            for (event,) in conn.execute("SELECT event FROM events WHERE ts >= ? AND session_id=? AND "
+                                         "event IN ('SubagentStart', 'SubagentStop') ORDER BY id",
+                                         (claim, sid)):
+                subs = subs + 1 if event == "SubagentStart" else max(0, subs - 1)
+        sets = ("ended_at=NULL, end_reason=NULL, held_state=NULL, restored_at=NULL, subagents=?, "
+                "tty=COALESCE(?, tty), interactive=?, resumed_at=?")
+        args = [subs, tty, 1 if interactive else 0, now]
+        if new_state != state:
+            sets = "state=?, state_since=?, " + sets
+            args = [new_state, now] + args
+        cur = conn.execute(
+            "UPDATE sessions SET " + sets + " WHERE session_id=? AND state=? AND ended_at IS ? AND "
+            "pid IS ? AND pid_start IS ? AND NOT EXISTS (SELECT 1 FROM sessions o WHERE o.pid=? AND "
+            "o.pid_start=? AND o.session_id<>? AND o.ended_at IS NULL)",
+            args + [sid, state, row.get("ended_at"), pid, pid_start, pid, pid_start, sid])
+        if cur.rowcount:
+            add_event(conn, sid, "reopened", {"pid": pid, "state": new_state}, now)
+        return cur.rowcount == 1
+
+
 def sort_inputs(conn):
     """(newest events.id, a fingerprint of (session_id, state, subagents) over un-ended rows):
     the ledger half of the tab sort's signature. Daemon state changes that write no event

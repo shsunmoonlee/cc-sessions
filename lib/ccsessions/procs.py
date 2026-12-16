@@ -18,6 +18,9 @@ import time
 # epoch is the same whatever zone the caller (hook, daemon, launchd) runs in.
 PS_ENV = dict(os.environ, LC_ALL="C", LANG="C", TZ="UTC0")
 CLAUDE_COMM = "claude"
+# the native installer's binary is named after its version (~/.local/share/claude/versions/
+# 2.1.348): a session started by that path, not through the `claude` link, has this comm
+VERSION_COMM = re.compile(r"^\d+\.\d+\.\d+$")
 SHELL_JOBS = ("zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", "-sh", "login")
 
 ALIVE, GONE, UNKNOWN = "alive", "gone", "unknown"
@@ -213,12 +216,20 @@ def ps_tree():
 
 
 def is_claude_comm(comm):
-    return os.path.basename((comm or "").strip()) == CLAUDE_COMM
+    """'claude' (any directory), or a bare version or one in a `versions` directory: the
+    native binary run by its own path. Missing it made a nested `<version> -p` run's hooks
+    walk past it to the parent session's claude and supersede that session's row."""
+    path = (comm or "").strip()
+    base = os.path.basename(path)
+    if base == CLAUDE_COMM:
+        return True
+    parent = os.path.dirname(path)
+    return bool(VERSION_COMM.match(base)) and (not parent or os.path.basename(parent) == "versions")
 
 
 def find_claude(start_pid, tree, max_steps=6):
-    """Walk ppid from start_pid to the first process whose comm basename is exactly
-    'claude'. Returns the pid or None."""
+    """Walk ppid from start_pid to the first claude process (is_claude_comm). Returns the
+    pid or None."""
     pid, steps = start_pid, 0
     while pid and pid in tree and steps <= max_steps:
         ppid, comm = tree[pid]
@@ -303,6 +314,18 @@ def is_interactive_argv(argv):
     """is_interactive_command over an exact argv: a prompt is one argument, so a ' -p ' in its
     text is never read as --print."""
     return _interactive_args(list(argv or [])[1:], exact=True)
+
+
+def interactive_of(pid, command):
+    """Whether the process pid, whose ps command text is `command`, is interactive: the ps
+    text first; when that says headless (a prompt's words look like flags, so it errs only
+    that way) the exact argv decides, if it can be read."""
+    interactive = is_interactive_command(command)
+    if not interactive:
+        argv = proc_argv(pid)
+        if argv:
+            interactive = is_interactive_argv(argv)
+    return interactive
 
 
 def parse_procargs2(buf):

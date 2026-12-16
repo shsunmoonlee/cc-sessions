@@ -298,6 +298,7 @@ path, `CC_SESSIONS_DB` the ledger, `CC_SESSIONS_LOG` the log). A config file tha
 | `wake_safety_s` | 30 | the sort and request loops look this often even when no ledger write or tab switch woke them |
 | `tty_refresh_s` | 600 | every pane's tty is re-read this often; in between only new tabs are read |
 | `ghost_reconcile_s` / `ghost_min_age_s` | 600 / 600 | how often the daemon ends non-interactive rows whose process is gone, once they have had no event this long |
+| `reopen_reconcile_s` / `reopen_min_age_s` / `reopen_max_age_s` | 60 / 30 / 86400 | how often the daemon reopens a row left ended whose resumed process runs but whose SessionStart never landed; the newest resume claim must be at least the min and at most the max age old |
 | `low_free_pct` / `high_free_pct` | 20 / 35 | evict below, stop at |
 | `swap_high_pct` | 75 | swap used % that counts as memory pressure (0 = off) |
 | `idle_min` | 10 | minutes idle, unfocused and without file activity |
