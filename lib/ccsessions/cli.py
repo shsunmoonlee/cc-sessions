@@ -77,19 +77,22 @@ def _restore_sigterm(prev):
         pass
 
 
-def hook_main(event, stdin=None, proc_finder=None, now=None):
-    """Apply one hook event to the ledger. Always returns 0 and prints nothing. A SIGTERM
+def hook_main(event, stdin=None, proc_finder=None, now=None, out=None):
+    """Apply one hook event to the ledger. Always returns 0. Prints nothing, except on
+    UserPromptSubmit for a linked child whose session_title lacks its parent tag: one JSON
+    line with sessionTitle (family.prompt_title). A SIGTERM
     while it runs (Claude Code's hook timeout) raises HookTimeout into the same failure
     path as any other error, so the marker and the log line are written."""
     prev = _install_sigterm()
     try:
-        return _hook_main(event, stdin, proc_finder, now)
+        return _hook_main(event, stdin, proc_finder, now, out)
     finally:
         _restore_sigterm(prev)
 
 
-def _hook_main(event, stdin, proc_finder, now):
+def _hook_main(event, stdin, proc_finder, now, out=None):
     cfg = sid = None
+    want = None
     try:
         cfg = config.load()
         raw = (stdin or sys.stdin.buffer).read(4 * 1024 * 1024)
@@ -103,8 +106,13 @@ def _hook_main(event, stdin, proc_finder, now):
         proc = (proc_finder or find_proc)()
         conn = ledger.connect(cfg.path("db"))
         try:
-            ledger.apply_event(conn, event, payload, proc, now,
-                               projects=cfg.path("claude_projects"))
+            ledger.apply_event(conn, event, payload, proc, now, projects=cfg.path("claude_projects"))
+            if event == "UserPromptSubmit":
+                try:
+                    from . import family
+                    want = family.prompt_title(conn, sid, payload)
+                except Exception as exc:
+                    log_line(cfg, "%s %s sessionTitle skipped: %s: %s" % (event, sid[:8], type(exc).__name__, exc))
         finally:
             conn.close()
         m = marker_path(cfg, sid)
@@ -112,6 +120,12 @@ def _hook_main(event, stdin, proc_finder, now):
             try:
                 os.unlink(m)
             except OSError:
+                pass
+        if want:
+            try:
+                (out or sys.stdout).write(json.dumps({"hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit", "sessionTitle": want}}) + "\n")
+            except Exception:
                 pass
     except BaseException as exc:  # noqa: B902 - a hook must never fail Claude Code
         try:
@@ -200,6 +214,7 @@ def status_data(cfg, conn, now=None):
 
 
 def cmd_status(cfg, a):
+    from . import family, ledger
     conn = _open(cfg)
     d = status_data(cfg, conn)
     if a.json:
@@ -219,12 +234,13 @@ def cmd_status(cfg, a):
         "?" if m["swap_pct"] is None else m["swap_pct"], d["swap_high_pct"] or "off",
         ", ".join("%s %dMB" % (t["app"], t["rss_mb"]) for t in m["top"])))
     print("%-10s %-6s %-3s %-6s %-2s %-8s %-8s %s" % ("STATE", "FOR", "SUB", "FOCUS", "EV", "TTY", "SID", "CWD  TITLE"))
+    links = ledger.all_links(conn)
     for s in d["sessions"]:
         print("%-10s %-6s %-3d %-6s %-2d %-8s %-8s %s  %s" % (
             s["state"], _age(now, now - s["idle_s"]) if s["idle_s"] is not None else "-",
             s["subagents"], _age(now, now - s["focus_age_s"]) if s["focus_age_s"] is not None else "-",
             s["evictions_today"], s["tty"] or "-", s["session_id"][:8],
-            tilde_path(s["cwd"] or ""), (s["title"] or "")[:40]))
+            tilde_path(s["cwd"] or ""), family.fit(s["title"], links.get(s["session_id"]), 40)))
     return 0
 
 
@@ -271,6 +287,16 @@ def cmd_peer(cfg, a):
 def cmd_replies(cfg, a):
     from . import replies
     return replies.cmd(cfg, _open(cfg, readonly=True), a)
+
+
+def cmd_children(cfg, a):
+    from . import family
+    return family.cmd_children(cfg, _open(cfg, readonly=True), a)
+
+
+def cmd_parent(cfg, a):
+    from . import family
+    return family.cmd_parent(cfg, _open(cfg, readonly=True), a)
 
 
 def cmd_pending(cfg, a):
@@ -697,6 +723,11 @@ def build_parser():
     p = sub.add_parser("replies", help="a markdown page of each prompt and Claude's final reply")
     from . import replies
     replies.add_arguments(p)
+    from . import family
+    p = sub.add_parser("children", help="the sessions this one started (cc-tabs new), with live state")
+    family.add_children_arguments(p)
+    p = sub.add_parser("parent", help="the session that started this one, the relation and the chain")
+    family.add_parent_arguments(p)
     p = sub.add_parser("pending", help="background work a transcript still has in flight (JSON)")
     p.add_argument("transcript")
     p = sub.add_parser("holds", help="exit 0 if a session holds PATH, 1 if not, 2 if unknown")
@@ -732,6 +763,7 @@ def build_parser():
 
 COMMANDS = {"state": cmd_state, "status": cmd_status, "hibernate": cmd_hibernate,
             "wake": cmd_wake, "peer": cmd_peer, "replies": cmd_replies, "pending": cmd_pending,
+            "children": cmd_children, "parent": cmd_parent,
             "holds": cmd_holds,
             "restore": cmd_restore, "tabs": cmd_tabs, "import-legacy": cmd_import_legacy,
             "doctor": cmd_doctor, "reap": cmd_reap}
@@ -741,6 +773,9 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "hook":
         return hook_main(argv[1] if len(argv) > 1 else "unknown")
+    if argv and argv[0] == "family-hook":
+        from . import family
+        return family.hook_main()
     cfg = config.load()
     if argv and argv[0] == "daemon":
         return cmd_daemon(cfg, argv[1:])

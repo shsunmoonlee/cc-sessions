@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from . import config, ledger, pending
+from . import config, family, ledger, pending
 
 HEADING_MAX = 90
 CANDIDATES_SHOWN = 5
@@ -213,7 +213,8 @@ def render(turns, title, session_id, start=1, total=None, now=None):
 
 def add_arguments(p):
     p.add_argument("target", nargs="?", default=None,
-                   help="session id (8+ char prefix or full) or exact title; default: this session")
+                   help="session id (8+ char prefix or full) or exact title (^id/+id tags optional); "
+                        "default: this session")
     p.add_argument("--last", type=int, default=None, metavar="N", help="only the last N turns")
     p.add_argument("--stdout", action="store_true", help="print instead of writing a file")
     p.add_argument("--open", action="store_true", help="open the written file with md-open")
@@ -229,6 +230,9 @@ def _resolve(conn, target):
         found = [r for r in rows if (r.get("session_id") or "").lower().startswith(low)]
     if not found:
         found = [r for r in rows if (r.get("title") or "").strip().lower() == low]
+    if not found and family.strip_tags(t):
+        want = family.strip_tags(t).lower()
+        found = [r for r in rows if family.strip_tags(r.get("title")).lower() == want]
     by_sid = {}
     for r in found:
         by_sid.setdefault(r["session_id"], r)

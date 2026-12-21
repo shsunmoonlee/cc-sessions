@@ -5,7 +5,7 @@ here runs by itself; every command acts when asked and never moves or closes a t
   cc-tabs sort [--all] [--dry-run]          pinned, needs you, the rest by recency, other tabs
   cc-tabs find [--json]                     every resumable session, newest first
   cc-tabs open <session_id>                 select its tab, or wake it in a new one
-  cc-tabs new <name> [--prompt-file F | --prompt TEXT] [--cwd DIR]
+  cc-tabs new <name> [--prompt-file F | --prompt TEXT] [--cwd DIR] [--dependent] [--why TEXT]
                                             start a session in a new tab, as if typed there
   cc-tabs close-idle [--days 7] [--dry-run] [--json] [--only ID,ID]
                                             close tabs of long-hibernated sessions
@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
 def _libdir():
@@ -38,8 +39,8 @@ _LIB = _libdir()
 if _LIB and _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
-from ccsessions import (HIBERNATED, LIVE_STATES, PARKED_STATES, activity, cli, config, ledger,  # noqa: E402
-                        procs, restore, tabgroups, tabsort)
+from ccsessions import (HIBERNATED, LIVE_STATES, PARKED_STATES, activity, cli, config, family,  # noqa: E402
+                        ledger, procs, restore, tabgroups, tabsort)
 from ccsessions import tabs as tabfile  # noqa: E402
 
 REEXEC_ENV = "CC_TABS_REEXEC"
@@ -318,6 +319,7 @@ def cmd_open(cfg, conn, a):
 
 NEW_PROMPT_KEEP_S = 7 * 86400
 NEW_WAIT_S = 20.0
+WHY_MAX = 300
 
 
 def repo_root(cwd, run=subprocess.run):
@@ -334,10 +336,12 @@ def repo_root(cwd, run=subprocess.run):
     return cwd
 
 
-def new_line(root, name, prompt_file):
+def new_line(root, name, prompt_file, session_id=None):
     """The one line typed into the new tab: what you would type there yourself. The prompt is
     read from its file by the shell, so its text never passes through this line's quoting."""
     line = "cd %s && claude -n %s" % (shlex.quote(root), shlex.quote(name))
+    if session_id:
+        line += " --session-id %s" % shlex.quote(session_id)
     if prompt_file:
         line += ' "$(cat %s)"' % shlex.quote(prompt_file)
     return line
@@ -360,6 +364,26 @@ def save_prompt(cfg, text, now=None):
     with os.fdopen(fd, "w") as fh:
         fh.write(text)
     return path
+
+
+def spawner_session(env=None):
+    """The Claude session this command runs in ($CLAUDE_CODE_SESSION_ID, a full uuid), or None."""
+    v = ((os.environ if env is None else env).get("CLAUDE_CODE_SESSION_ID") or "").strip().lower()
+    return v if ledger.SID_RE.match(v) else None
+
+
+def new_link(conn, parent, relation, why, name):
+    """The link a spawn from `parent` records, not yet written: its child id is new."""
+    return {"child_sid": str(uuid.uuid4()), "parent_sid": parent, "relation": relation,
+            "reason": why or name, "parent_title": (ledger.get(conn, parent) or {}).get("title")}
+
+
+def same_base_children(conn, link, name):
+    """The parent's children that have not ended and carry the same base title as `name`."""
+    want = family.base(name, link).strip().lower()
+    return [k for k in ledger.children(conn, link["parent_sid"])
+            if not family.is_done(k["row"]) and k["row"]
+            and family.base(k["row"].get("title"), k).strip().lower() == want]
 
 
 def spawner_guid(env=None):
@@ -395,15 +419,19 @@ async def new_in_app(app, line, guid):
     return s
 
 
-async def wait_for_row(conn, session, since, timeout=None, step=0.5, clock=time.time):
+async def wait_for_row(conn, session, since, timeout=None, step=0.5, clock=time.time, sid=None):
     """-> (the ledger row a new claude in `session` writes at SessionStart, or None after
     `timeout` (default NEW_WAIT_S); its tty). The tty is asked again each round: a fresh tab may
-    not have one yet."""
+    not have one yet. With `sid` (an id given by --session-id) the row is that one."""
     end = clock() + (NEW_WAIT_S if timeout is None else timeout)
     tty = None
     while True:
         tty = tty or await pane_tty(session)
-        if tty:
+        if sid:
+            row = ledger.get(conn, sid)
+            if row:
+                return row, tty or row.get("tty")
+        elif tty:
             rows = ledger.all_rows(conn, "tty=? AND started_at>=? ORDER BY started_at DESC", (tty, since - 2))
             if rows:
                 return rows[0], tty
@@ -449,36 +477,68 @@ def cmd_new(cfg, conn, a):
             return 2
     root = repo_root(cwd)
     why = new_refusal(name, root, prompt_file, prompt)
+    if not why and not family.strip_tags(name):
+        why = "the session name is only a parent tag"
+    if not why and a.why is not None and has_control(a.why):
+        why = "--why has a control character"
+    if not why and a.why is not None and len(a.why) > WHY_MAX:
+        why = "--why is longer than %d characters" % WHY_MAX
     if why:
         print("cc-tabs: %s" % why, file=sys.stderr)
         return 2
     if not iterm_running():
         print("cc-tabs: iTerm2 is not running", file=sys.stderr)
         return 1
-    if prompt is not None and not prompt_file:
+    parent = spawner_session()
+    link, child, of = None, None, ""
+    if parent:
+        link = new_link(conn, parent, family.DEPENDENT if a.dependent else family.INDEPENDENT,
+                        (a.why or "").strip(), name)
+        child = link["child_sid"]
+        for k in same_base_children(conn, link, name):
+            print("cc-tabs: warning: %s already has a live child named \"%s\" (%s, %s)" % (
+                parent[:8], family.tagged(k["row"].get("title"), k), k["child_sid"][:8],
+                k["row"].get("state")), file=sys.stderr)
+        name = family.tagged(name, link)
+        of = '; child of %s%s (%s)' % (parent[:8], ' "%s"' % link["parent_title"] if link["parent_title"] else "",
+                                       link["relation"])
+        if prompt is not None:
+            prompt_file = save_prompt(cfg, prompt.rstrip("\n") + "\n\n" + family.contract_lines(
+                link, link["parent_title"]) + "\n")
+    elif prompt is not None and not prompt_file:
         prompt_file = save_prompt(cfg, prompt)
-    line = new_line(root, name, prompt_file)
+    line = new_line(root, name, prompt_file, child)
     since = time.time()
+    typed = []
+    if link:
+        ledger.add_link(conn, child, parent, link["relation"], link["reason"], link["parent_title"], name=name)
 
     async def in_app(app):
         s = await new_in_app(app, line, spawner_guid())
         if s is None:
             print("cc-tabs: no iTerm2 window to open a tab in", file=sys.stderr)
             return 1
+        typed.append(s)
         if a.no_wait:
-            print("typed `claude -n %s` into a new tab (%s)" % (shlex.quote(name), root))
+            print("typed `claude -n %s` into a new tab (%s)%s" % (shlex.quote(name), root, of))
             return 0
-        row, tty = await wait_for_row(conn, s, since)
+        row, tty = await wait_for_row(conn, s, since, sid=child)
         if row:
             if not row.get("title"):
                 ledger.heal_title(conn, row["session_id"], row.get("title"), name)
-            print("started %s \"%s\" in %s (%s)" % (row["session_id"], name, tty, root))
+            print("started %s \"%s\" in %s (%s)%s" % (row["session_id"], name, tty, root, of))
             return 0
         print("cc-tabs: typed `claude -n %s` into a new tab (%s, %s) but saw no session start within "
-              "%gs: look at that tab before starting it again" % (shlex.quote(name), tty or "tty unknown",
-                                                                   root, NEW_WAIT_S), file=sys.stderr)
+              "%gs: look at that tab before starting it again%s" % (shlex.quote(name), tty or "tty unknown",
+                                                                     root, NEW_WAIT_S, of), file=sys.stderr)
         return 3
-    return with_app(cfg, in_app)
+    try:
+        return with_app(cfg, in_app)
+    finally:
+        # nothing typed (no window, a cookie refusal's sys.exit, an iTerm2 error that with_app
+        # reports): no child will ever start under this id
+        if link and not typed:
+            ledger.remove_link(conn, child)
 
 
 # ------------------------------------------------------------------ close-idle
@@ -740,6 +800,9 @@ def build_parser():
     p.add_argument("--cwd", metavar="DIR",
                    help="start in this repo's main checkout (default: the current directory's)")
     p.add_argument("--no-wait", action="store_true", help="do not wait for the session id")
+    p.add_argument("--dependent", action="store_true",
+                   help="run from a Claude session: the parent waits on this child (default: independent)")
+    p.add_argument("--why", metavar="TEXT", help="one line on why the child exists (default: its name)")
     p = sub.add_parser("close-idle", help="close tabs of hibernated sessions idle this long")
     p.add_argument("--days", type=float, default=7.0)
     p.add_argument("--dry-run", "-n", action="store_true")

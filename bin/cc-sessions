@@ -14,7 +14,7 @@ def _libdir():
 
 
 if __name__ == "__main__":
-    hook = len(sys.argv) > 1 and sys.argv[1] == "hook"
+    hook = len(sys.argv) > 1 and sys.argv[1] in ("hook", "family-hook")
     try:
         lib = _libdir()
         if lib is None:

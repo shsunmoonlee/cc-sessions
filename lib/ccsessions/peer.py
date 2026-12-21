@@ -13,7 +13,7 @@ import os
 import re
 import time
 
-from . import ENDED, EVICTING, HIBERNATED, LIVE_STATES, RESUMING, ledger, procs
+from . import ENDED, EVICTING, HIBERNATED, LIVE_STATES, RESUMING, family, ledger, procs
 
 FOUND, UNKNOWN, UNREACHABLE, GONE_FOR_GOOD, AMBIGUOUS = 0, 2, 3, 4, 5
 WAKE_KIND = "wake-background"
@@ -74,7 +74,9 @@ def resolve(conn, target, reg):
     stale derived name (its worktree directory). Several ids = ambiguous. A name several live
     sessions share resolves to nothing: SendMessage tells those apart by their [ref] itself.
     A stale name counts every session ever run in that worktree, ended ones too: the name may
-    have been an ended one's, and waking its surviving sibling would misroute the message."""
+    have been an ended one's, and waking its surviving sibling would misroute the message.
+    Last, names and titles compared without their ^id/+id parent tags: one match resolves,
+    several are returned as candidates (ambiguous)."""
     t = strip_ref(target)
     low = t.lower()
     if not t:
@@ -98,7 +100,23 @@ def resolve(conn, target, reg):
                 if os.path.basename((r.get("launch_cwd") or r.get("cwd") or "").rstrip("/")) == base]
         if rows:
             return [r["session_id"] for r in rows], "worktree"
-    return [], None
+    return base_matches(conn, t, reg)
+
+
+def base_matches(conn, target, reg):
+    """A target carrying a tag matches only names with that same tag or none."""
+    want = family.strip_tags(target).lower()
+    if not want:
+        return [], None
+    tags = family.tags_of(target)
+
+    def same(name):
+        return family.strip_tags(name).lower() == want and (not tags or family.tags_of(name) in ("", tags))
+    sids = [sid for sid, e in reg.items() if same(str(e.get("name", "")))]
+    for r in _rows(conn, "title IS NOT NULL", ()):
+        if r["session_id"] not in sids and same(r["title"]):
+            sids.append(r["session_id"])
+    return (sids, "name without its tag") if sids else ([], None)
 
 
 def pending_wake(conn, sid, now):

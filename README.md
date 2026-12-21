@@ -137,6 +137,9 @@ cc-sessions state <sid>              the state word (exit 1 + "unknown" if not i
 cc-sessions hibernate <sid>|--all-idle   ask the daemon (explicit: skips pressure + idle time only)
 cc-sessions wake <sid>|--all         resume in the original tab, or a new tab if it is gone
 cc-sessions pending <transcript>     {"pending": [...], "last_text": "..."}; unreadable = pending
+cc-sessions children [<parent id|title>] [--all] [--json]   sessions this one started (default: $CLAUDE_CODE_SESSION_ID)
+cc-sessions parent [<sid>]           the session that started this one, the relation, why, the chain
+cc-sessions family-hook              SessionStart hook: the parent/children context (never fails)
 cc-sessions holds <path> [-v]        exit 0 held, 1 free, 2 ledger unreadable (treat != 1 as held)
 cc-sessions restore [--auto] [--dry-run] [--dismiss] [--snapshot PATH] [--limit N] [--include-hibernated] [--max-age-days N]
 cc-sessions tabs [--json]            tab snapshots, and what restore would open now
@@ -149,6 +152,8 @@ cc-resume <sid> [--cwd DIR] [--dry-run]   resume a session, unparking its worktr
 cc-tabs sort [--all] [--dry-run]     order tabs, see below; cc-tabsort is the same command
 cc-tabs find [--json]                every resumable session, newest first
 cc-tabs open <sid>                   select its tab, or wake it in a new one
+cc-tabs new <name> [--prompt-file F | --prompt TEXT] [--cwd DIR] [--no-wait] [--dependent] [--why TEXT]
+                                     start a session in a new tab, as if typed there
 cc-tabs close-idle [--days 7] [--dry-run] [--json] [--only ID,ID]
 cc-tabs group add <name> [--session ID] | remove [--session ID] | rename <old> <new>
 cc-tabs group delete <name> | color <name> <#rrggbb|none> | list [--json]
@@ -228,6 +233,51 @@ just before it is kept and `Older snapshots` undoes it; a smaller close keeps no
 **Groups and pins** live in `cc-sessions-groups.json` beside the ledger (`groups_file`). A group has
 no color until you give it one. Colors go on each session's own copy of its profile, so the shared
 profile is untouched.
+
+### Parent and child sessions
+
+`cc-tabs new` run from inside a Claude session (`$CLAUDE_CODE_SESSION_ID` holds a session id)
+records the spawner as the new session's parent. It makes the child's session id itself, writes
+the link to the ledger's `links` table before the tab opens, and types
+`claude -n '<name> ^<parent8>' --session-id <id> "$(cat <prompt file>)"`. The relation is
+`independent` (the default: the child owns its lane, the parent wants the outcome) or, with
+`--dependent`, `dependent` (the parent waits on it); the name tag is ` ^<parent8>` or
+` +<parent8>`. `--why` is one line on why the child exists (default: its name). Two lines naming
+the parent and how to report (DONE or BLOCKED by SendMessage to the parent's 8-char id) are
+appended to a copy of the first prompt; the caller's prompt file is not changed, and with no
+prompt nothing is added. It warns when the parent already has a child with the same name that has
+not ended. Run from a plain shell, with no such variable, nothing is linked and the line is what
+it always was.
+
+The link is the truth and the tag a rendering of it: `status`, `children` and the hook render the
+tag from the link wherever the title lost it, and `status` shortens a long title before its tag.
+`cc-sessions peer` and `replies` also match a name or title without its tag (exact matches first;
+several matches are listed as ambiguous; a target that carries a tag matches only names with that
+tag or none). Search for a tagged name with fixed strings (`rg -F`):
+`^` and `+` are regex characters.
+
+`family-hook` gives a child a PARENT SESSION block (parent id, title and state, why, relation, how
+to report, the chain up to 4 levels) and a parent a CHILD SESSIONS block (its 12 newest children
+that have not ended; one that never started drops out after 10 minutes, `children --all` still
+lists it), on every SessionStart source, so both survive `/compact`. A session with no
+family gets no output. Wire it with no matcher:
+
+```json
+"SessionStart": [{"hooks": [{"type": "command", "command": "$HOME/.claude/bin/cc-sessions family-hook 2>/dev/null || true", "timeout": 5}]}]
+```
+
+**Rename repair.** A child renamed by hand (`/rename`) without its tag gets it back at its next
+turn: a typed prompt, or a message from another session. Then `cc-sessions hook UserPromptSubmit`
+prints one line, `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "sessionTitle":
+"<title> ^<parent8>"}}`, when the payload's `session_title` lacks the tag (control characters
+dropped, at most 100 characters), which renames the session, its tab and its ListAgents name at
+once. A title that already carries the tag, an unlinked session and a payload without a title get
+no output, and after 3 such lines in a row with no turn that already carried the tag it stops
+until one does, so a title Claude Code does not take is never sent on every turn. Nothing heals
+at session start: a title set there leaves the registry name stale. Every hook event also records
+the payload's `session_title` as the ledger title, so the title column follows hand renames.
+
+The table is additive: the schema version is unchanged and code without it ignores it.
 
 ### restore
 
