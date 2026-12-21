@@ -82,6 +82,32 @@ class Policy(TempEnv):
                         (self.row(state_since=NOW - 5), {"identity_fn": lambda r: "pid reused"})]:
             self.assertIsNotNone(self.guard(row, explicit=True, **kw))
 
+    def test_close_skips_recency_guards_but_not_work_or_a_fresh_focus(self):
+        just_done = dict(state_since=NOW - 5, resumed_at=NOW - 60, last_focus_at=NOW - 5 * 60)
+        known = lambda r: None
+        known.known = lambda r: True
+        self.assertIsNone(self.guard(self.row(**just_done), explicit="close", status_fn=known,
+                                     activity_fn=lambda r: NOW - 1, evictions_today={"s1": 9}))
+        unknown = lambda r: None
+        unknown.known = lambda r: False
+        self.assertTrue(self.guard(self.row(**just_done), explicit="close", status_fn=unknown,
+                                   activity_fn=lambda r: NOW - 1).startswith("active 0m ago"))
+        self.assertIsNotNone(self.guard(self.row(**just_done), explicit=True, activity_fn=lambda r: NOW - 1))
+        for row, kw, want in [
+                (self.row(last_focus_at=NOW - 60), {}, "focused 1m ago"),
+                (self.row(), {"focus_state": focus(visible=("ttys001",))}, "visible tab"),
+                (self.row(state="busy", state_since=NOW - 60), {}, "state=busy"),
+                (self.row(state="waiting"), {}, "state=waiting"),
+                (self.row(subagents=1), {}, "subagents=1"),
+                (self.row(), {"children_fn": lambda r: ["make"]}, "running: make"),
+                (self.row(), {"pending_fn": lambda r: {"pending": ["1 agent running"], "has_user": True}},
+                 "pending: 1 agent"),
+                (self.row(), {"identity_fn": lambda r: "pid reused"}, "pid reused"),
+                (self.row(transcript=None), {}, "no transcript")]:
+            got = self.guard(row, explicit="close", **kw)
+            self.assertIsNotNone(got, want)
+            self.assertTrue(got.startswith(want), "%r vs %r" % (got, want))
+
     def test_R6_stale_busy_rescue(self):
         interrupted = {"pending": [], "has_user": True, "last_kind": "user",
                        "last_user_text": "[Request interrupted by user]"}

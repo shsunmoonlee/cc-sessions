@@ -689,7 +689,7 @@ def cmd_close(cfg, conn, a, out=print, err=None, clock=time.time, sleep=time.sle
             err("cc-sessions children close: not closed: the cc-sessions daemon is not running (`cc-sessions doctor`)")
             return 1
         since = clock()
-        rid = ledger.add_request(conn, "hibernate", child)
+        rid = ledger.add_request(conn, "close", child)
         end = since + wait_s
         res = None
         while True:
@@ -706,6 +706,10 @@ def cmd_close(cfg, conn, a, out=print, err=None, clock=time.time, sleep=time.sle
             err("cc-sessions children close: not closed: the daemon did not answer within %gs; request #%d "
                 "cancelled; if the daemon had already started, the child may still hibernate; run close again"
                 % (wait_s, rid))
+            return 1
+        if res == "unknown request kind":
+            err("cc-sessions children close: not closed: the running cc-sessions daemon is older than this "
+                "command; restart it: launchctl kickstart -k gui/$(id -u)/com.cc-sessions.daemon")
             return 1
         if res not in HIBERNATE_OK or ledger.state_of(conn, child) != HIBERNATED:
             err("cc-sessions children close: not closed: the daemon kept %s: %s" % (c8, daemon_reason(cfg, res, c8, since)))

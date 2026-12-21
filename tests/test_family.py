@@ -954,7 +954,7 @@ class Close(TempEnv):
         self.t = [1000.0]
 
     def daemon(self, s):
-        """The fake daemon answers the newest open hibernate request on the first poll."""
+        """The fake daemon answers the newest open close request on the first poll."""
         self.t[0] += s
         if self.answer is None:
             return
@@ -977,6 +977,12 @@ class Close(TempEnv):
 
     def link(self):
         return ledger.get_link(self.conn, C)
+
+    def test_close_sends_the_close_request_kind(self):
+        rc, _, _ = self.close("bbbb2222")
+        self.assertEqual(rc, 0)
+        self.assertEqual([tuple(r) for r in self.conn.execute("SELECT kind, session_id FROM requests")],
+                         [("close", C)])
 
     def test_only_the_parent(self):
         rc, _, err = self.close("bbbb2222", caller=C2)
