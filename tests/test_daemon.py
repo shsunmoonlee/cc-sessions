@@ -83,7 +83,7 @@ class Policy(TempEnv):
             self.assertIsNotNone(self.guard(row, explicit=True, **kw))
 
     def test_close_skips_recency_guards_but_not_work_or_a_fresh_focus(self):
-        just_done = dict(state_since=NOW - 5, resumed_at=NOW - 60, last_focus_at=NOW - 5 * 60)
+        just_done = dict(state_since=NOW - 5, resumed_at=NOW - 60, last_focus_at=NOW - 11 * 60)
         known = lambda r: None
         known.known = lambda r: True
         self.assertIsNone(self.guard(self.row(**just_done), explicit="close", status_fn=known,
@@ -95,6 +95,7 @@ class Policy(TempEnv):
         self.assertIsNotNone(self.guard(self.row(**just_done), explicit=True, activity_fn=lambda r: NOW - 1))
         for row, kw, want in [
                 (self.row(last_focus_at=NOW - 60), {}, "focused 1m ago"),
+                (self.row(last_focus_at=NOW - 5 * 60), {}, "focused 5m ago"),
                 (self.row(), {"focus_state": focus(visible=("ttys001",))}, "visible tab"),
                 (self.row(state="busy", state_since=NOW - 60), {}, "state=busy"),
                 (self.row(state="waiting"), {}, "state=waiting"),

@@ -338,6 +338,24 @@ class ClaudeStatusGuard(Base):
         finally:
             procs.identity_probe, procs.ps_commands = orig
 
+    def test_compute_policy_wires_the_turn_caffeinate_rule(self):
+        orig = (procs.identity_probe, procs.ps_commands)
+        procs.identity_probe = lambda pid, start, **kw: procs.ALIVE
+        procs.ps_commands = lambda: {111: (1, 100, "claude"), 112: (111, 1, "caffeinate -i -t 300")}
+        try:
+            focus = {"tty_guid": {"ttys001": "G1"}, "visible_ttys": set(), "visible_guids": set()}
+            self.status("idle")
+            for explicit, kept_by in ((False, "running: caffeinate"), (True, "running: caffeinate"),
+                                      ("close", None), ("restart", None)):
+                cands, kept, _, _ = D.compute_policy(self.cfg, focus, [self.row()], {}, explicit=explicit,
+                                                     now=self.now)
+                if kept_by is None:
+                    self.assertEqual([r["session_id"] for r in cands], [self.SID], (explicit, kept))
+                else:
+                    self.assertEqual(kept[0][1], kept_by, explicit)
+        finally:
+            procs.identity_probe, procs.ps_commands = orig
+
     def test_daemon_pressure_and_idle_passes_keep_a_waiting_session(self):
         import asyncio
         from ccsessions import ledger

@@ -497,11 +497,22 @@ def is_git_fsmonitor(cmd):
     return os.path.basename((c.split() or [""])[0]) == "git" or c.startswith(CC_SUBPROCESS_WRAPPER)
 
 
-def working_children(pid, table, helper_patterns):
+TURN_CAFFEINATE = re.compile(r"^caffeinate -i -t \d+$")
+
+
+def is_turn_caffeinate(cmd):
+    """The `caffeinate -i -t <seconds>` Claude Code starts on each turn; it lingers up to five
+    minutes after the turn ends. Only this exact form: other flags are someone's job."""
+    return bool(TURN_CAFFEINATE.match((cmd or "").strip()))
+
+
+def working_children(pid, table, helper_patterns, idle_turn=False):
     """Descendants of pid that count as work. A Bash-tool/Monitor shell (its command
     sources a shell snapshot) is always work, whatever helper_patterns say. A helper (MCP
     server, launcher, hook runner, git fsmonitor daemon) and its whole subtree are ignored;
-    anything else (caffeinate, a dev server) is work."""
+    anything else (caffeinate, a dev server) is work. idle_turn=True (Claude Code says its
+    turn is over) also ignores a DIRECT child that is Claude Code's own timed caffeinate
+    (is_turn_caffeinate); its own children, if any, still count."""
     kids = {}
     for cpid, ent in table.items():
         kids.setdefault(ent[0], []).append(cpid)
@@ -512,6 +523,9 @@ def working_children(pid, table, helper_patterns):
             continue
         seen.add(c)
         cmd = table[c][-1]
+        if idle_turn and table[c][0] == pid and is_turn_caffeinate(cmd):
+            stack.extend(kids.get(c, []))
+            continue
         if SHELL_SNAPSHOT in cmd:
             out.append("shell task")
             stack.extend(kids.get(c, []))
