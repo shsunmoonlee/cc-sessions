@@ -312,8 +312,11 @@ and the ordinary tag heal takes over. Whitespace in the title is collapsed. A me
 SendMessage, applies it at once.
 
 **Close.** `cc-sessions children close <child> [--keep-tab]`, parent only as for rename, queues the
-daemon's guarded `hibernate` request and waits up to 20 s for its result. When the daemon keeps the
-session, nothing is closed and its reason is printed (the request's `kept: <reason>`, or for an
+daemon's guarded `close` request and waits up to 20 s for its result. A `close` request keeps every
+work guard of an explicit hibernate (busy, waiting, subagents, background work, working children,
+the visible tab) but skips the recency ones (recent file activity, the resume cooldown, the daily
+cap) and keeps a focus only for `close_focus_min` (2), so a parent can close a child right after
+its DONE. When the daemon keeps the session, nothing is closed and its reason is printed (the request's `kept: <reason>`, or for an
 older daemon the matching log line), exit 1. With no answer the request is cancelled (the daemon
 skips a cancelled request and never overwrites a cancel); if the daemon finished it first, its
 result is used. Then the tab is closed through `cc-tabs close-idle
@@ -422,6 +425,7 @@ path, `CC_SESSIONS_DB` the ledger, `CC_SESSIONS_LOG` the log). A config file tha
 | `idle_hibernate_min` | 0 (off) | hibernate any session idle this many minutes, regardless of memory |
 | `idle_hibernate_per_tick` | 3 | most idle-pass evictions per tick |
 | `cooldown_min` | 45 | no eviction this soon after a resume |
+| `close_focus_min` | 2 | `children close` keeps a child focused this recently (the other recency guards do not apply to a close) |
 | `max_evictions_per_day` | 3 | per session |
 | `max_evictions_per_pass` | 10 | most evictions one memory-pressure pass makes; the next tick continues (0 = no cap) |
 | `term_grace_s` | 15 | SIGTERM to SIGKILL |

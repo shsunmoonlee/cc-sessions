@@ -62,6 +62,7 @@ RESTORE_SETTLE_S = 60
 TITLE_RETRY_S = 30
 # `cc-sessions peer` waits under a minute for a wake it queued; older ones are expired, not run
 WAKE_BACKGROUND_TTL_S = 120
+CLOSE_REQUEST_TTL_S = 60
 REQUEST_RETRY = object()  # do_request: leave the request queued for the next poll
 SESSION_END_WAIT_S = 5
 TAB_SHELL_WAIT_S = 20
@@ -188,9 +189,15 @@ def guard_reason(row, now, cfg, focus_state, pending_fn, children_fn, identity_f
                  activity_fn=None, evictions_today=None, hook_failed=None, explicit=False,
                  status_fn=None):
     """Why this row must be kept, or None when it may be evicted. Cheap checks first; the
-    transcript, file-activity and process-tree checks run only for rows that got that far."""
+    transcript, file-activity and process-tree checks run only for rows that got that far.
+    explicit=True (a hibernate request) skips only the idle-state minimum. explicit="close" (a
+    parent's `children close`) also skips the recency guards: the resume cooldown, the daily cap
+    and, when Claude Code's own status is known (status_fn.known), file activity; it keeps a
+    focus only for close_focus_min. Every work guard (state, subagents, background work, working
+    children) and the visible tab still keep it."""
     sid = row["session_id"]
     idle_s_min = float(cfg["idle_min"]) * 60
+    closing = explicit == "close"
     if row.get("source") != "hook":
         return "source=%s" % row.get("source")
     if row.get("interactive") == 0:
@@ -213,13 +220,14 @@ def guard_reason(row, now, cfg, focus_state, pending_fn, children_fn, identity_f
     if tty in (focus_state.get("visible_ttys") or set()):
         return "visible tab"
     lf = row.get("last_focus_at")
-    if lf and now - lf < idle_s_min:
+    focus_s = float(cfg.get("close_focus_min", 2)) * 60 if closing else idle_s_min
+    if lf and now - lf < focus_s:
         return "focused %dm ago" % _mins(now - lf)
     ra = row.get("resumed_at")
-    if ra and now - ra < float(cfg["cooldown_min"]) * 60:
+    if not closing and ra and now - ra < float(cfg["cooldown_min"]) * 60:
         return "cooldown (resumed %dm ago)" % _mins(now - ra)
     n = (evictions_today or {}).get(sid, 0)
-    if n >= int(cfg["max_evictions_per_day"]):
+    if not closing and n >= int(cfg["max_evictions_per_day"]):
         return "evicted %dx today" % n
     if identity_fn is not None:
         why = identity_fn(row)
@@ -231,7 +239,9 @@ def guard_reason(row, now, cfg, focus_state, pending_fn, children_fn, identity_f
             return why
     if not row_transcript(row, cfg):
         return "no transcript"
-    if activity_fn is not None:
+    status_known = getattr(status_fn, "known", None)
+    skip_activity = closing and status_known is not None and status_known(row)
+    if activity_fn is not None and not skip_activity:
         newest = activity_fn(row)
         if newest is None:
             return "activity unreadable"
@@ -418,6 +428,15 @@ def default_status(cfg):
         if row.get("pid") is None:
             return None
         return status_reason(read_registry(sessions_dir, row["pid"]))
+
+    def known(row):
+        """True when the registry gives a status: then it, not the transcript's mtime, tells
+        whether a turn is running (an older Claude Code writes no status)."""
+        if row.get("pid") is None:
+            return False
+        d = read_registry(sessions_dir, row["pid"])
+        return isinstance(d, dict) and d.get("status") is not None
+    check.known = known
     return check
 
 
@@ -2487,12 +2506,21 @@ class Daemon(object):
             row = ledger.get(self.conn, sid)
             return await self.title_tab(row, req.get("ts")) if row else "unknown session"
         free = await self.off(procs.free_pct)
-        if kind == "hibernate":
+        if kind == "close":
+            # `children close` waits CLOSE_REQUEST_TTL_S at most and cancels after that: a close
+            # that runs later (the CLI was killed, the daemon was down) ends a session nobody is
+            # waiting to close
+            ts = req.get("ts") or 0
+            if ts < self.started_at or time.time() - ts > CLOSE_REQUEST_TTL_S:
+                return "expired"
+        if kind in ("hibernate", "close"):
             row = ledger.get(self.conn, sid)
             if not row:
                 return "unknown session"
             self.kept_why.pop(sid, None)
-            out = await self.pick_and_evict(free, rows=[row], explicit=True)
+            closing = kind == "close" and link_of(self.conn, sid) is not None
+            out = await self.pick_and_evict(free, rows=[row], explicit="close" if closing else True,
+                                            reason="close" if closing else None)
             why = self.kept_why.pop(sid, None)
             return out or ("kept: %s" % why if why else "kept (see log)")
         if kind == "hibernate-all-idle":

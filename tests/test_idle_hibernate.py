@@ -54,6 +54,7 @@ class IdleBase(TempEnv):
         self.pending = {}
         self.children = {}
         self.policy_cfgs = []
+        self.explicits = []
         self.evicted = []
         self.outcome = "term"
         self.focus = None
@@ -76,6 +77,7 @@ class IdleBase(TempEnv):
         async def policy(focus_state, rows=None, explicit=False, exclude=(), cfg=None):
             c = cfg or self.cfg
             self.policy_cfgs.append(c)
+            self.explicits.append(explicit)
             now = time.time()
             rows = D.live_rows(self.conn) if rows is None else rows
             rows = [r for r in rows if r["session_id"] not in exclude]
@@ -533,6 +535,31 @@ class HibernateRequestReason(IdleBase):
         d = self.daemon_with_memory()
         self.assertEqual(arun(d.do_request({"kind": "hibernate", "session_id": "r"})), "term")
         self.assertEqual(self.sids(), ["r"])
+
+    def test_request_kinds_pick_their_guard_mode(self):
+        self.add("r", "ttys001")
+        d = self.daemon_with_memory()
+        arun(d.do_request({"kind": "hibernate", "session_id": "r"}))
+        self.assertEqual((self.explicits[-1], self.evicted[-1]), (True, ("r", None)))
+        ledger.add_link(self.conn, "r", "p", "independent")
+        with ledger.tx(self.conn):
+            self.conn.execute("UPDATE sessions SET state='idle' WHERE session_id='r'")
+        self.assertEqual(arun(d.do_request({"kind": "close", "session_id": "r", "ts": time.time()})), "term")
+        self.assertEqual((self.explicits[-1], self.evicted[-1]), ("close", ("r", "close")))
+
+    def test_close_of_an_unlinked_session_gets_hibernate_guards(self):
+        self.add("u", "ttys001")
+        d = self.daemon_with_memory()
+        self.assertEqual(arun(d.do_request({"kind": "close", "session_id": "u", "ts": time.time()})), "term")
+        self.assertEqual((self.explicits[-1], self.evicted[-1]), (True, ("u", None)))
+
+    def test_a_stale_close_expires(self):
+        self.add("r", "ttys001")
+        ledger.add_link(self.conn, "r", "p", "independent")
+        d = self.daemon_with_memory()
+        for ts in (d.started_at - 1, time.time() - D.CLOSE_REQUEST_TTL_S - 5, None):
+            self.assertEqual(arun(d.do_request({"kind": "close", "session_id": "r", "ts": ts})), "expired")
+        self.assertEqual(self.evicted, [])
 
 
 class CancelledRequests(IdleBase):
