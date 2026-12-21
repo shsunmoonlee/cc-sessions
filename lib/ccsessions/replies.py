@@ -231,8 +231,7 @@ def _resolve(conn, target):
     if not found:
         found = [r for r in rows if (r.get("title") or "").strip().lower() == low]
     if not found and family.strip_tags(t):
-        want = family.strip_tags(t).lower()
-        found = [r for r in rows if family.strip_tags(r.get("title")).lower() == want]
+        found = [r for r in rows if family.same_base(t, r.get("title"))]
     by_sid = {}
     for r in found:
         by_sid.setdefault(r["session_id"], r)

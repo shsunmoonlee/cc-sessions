@@ -104,14 +104,13 @@ def resolve(conn, target, reg):
 
 
 def base_matches(conn, target, reg):
-    """A target carrying a tag matches only names with that same tag or none."""
-    want = family.strip_tags(target).lower()
-    if not want:
+    """A target carrying a tag matches only names with the same parent id (either sigil) or none
+    (family.same_base)."""
+    if not family.strip_tags(target):
         return [], None
-    tags = family.tags_of(target)
 
     def same(name):
-        return family.strip_tags(name).lower() == want and (not tags or family.tags_of(name) in ("", tags))
+        return family.same_base(target, name)
     sids = [sid for sid, e in reg.items() if same(str(e.get("name", "")))]
     for r in _rows(conn, "title IS NOT NULL", ()):
         if r["session_id"] not in sids and same(r["title"]):

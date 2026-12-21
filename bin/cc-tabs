@@ -217,9 +217,11 @@ async def sort_window(cfg, conn, win, doc, dry_run=False, out=print, now=None):
         order = tabsort.hold_current(order, held)
     moved = sum(1 for pos, i in enumerate(order) if pos != i)
     if dry_run:
+        links = family.safe_links(conn)
         for pos, i in enumerate(order):
             rows, info = tabs[i]["rows"], infos[i]
-            title = activity.display_title(rows[0])[:60] if rows else "(no session)"
+            title = (activity.display_title(rows[0], links.get(rows[0]["session_id"]), 60) if rows
+                     else "(no session)")
             group = " [%s]" % info["group"] if info["group"] else ""
             here = " (current, held)" if i == held else ""
             out("%3d %s %-9s %-20s %s%s%s" % (pos + 1, "*" if pos != i else " ",
@@ -256,26 +258,28 @@ def cmd_sort(cfg, conn, a):
 
 # ------------------------------------------------------------------ find, open
 
-def find_data(cfg, conn, live_guids):
+def find_data(cfg, conn, live_guids, links=None):
     doc, err = tabgroups.read(cfg)
     if err:
         print("cc-tabs: %s" % err, file=sys.stderr)
     rows = activity.resumable_rows(conn)
     return activity.find_rows(rows, activity.activity_times(conn, cfg, rows),
                               lambda s: tabgroups.group_of(doc, s), lambda s: tabgroups.is_pinned(doc, s),
-                              live_guids)
+                              live_guids, family.safe_links(conn) if links is None else links)
 
 
 def cmd_find(cfg, conn, a):
     # iterm_guids asks over osascript only when iTerm2 is running, and needs no iterm2 package
-    rows = find_data(cfg, conn, restore.iterm_guids())
+    links = family.safe_links(conn)
+    rows = find_data(cfg, conn, restore.iterm_guids(), links)
     if a.json:
         print(json.dumps(rows, indent=1))
         return 0
     now = time.time()
     for d in rows:
         print("%-8s %-6s %-10s %-4s %s  %s" % (d["session_id"][:8], cli._age(now, d["activity"]), d["state"],
-                                               "open" if d["tab_open"] else "-", d["title"][:60], d["group"]))
+                                               "open" if d["tab_open"] else "-",
+                                               family.fit(d["title"], links.get(d["session_id"]), 60), d["group"]))
     return 0
 
 
@@ -401,9 +405,10 @@ def target_window(app, guid):
     return app.current_terminal_window
 
 
-async def new_in_app(app, line, guid):
+async def new_in_app(app, line, guid, typed=None):
     """Open a tab at the end of the spawner's window, type `line`, put the selection back.
-    -> the new tab's iTerm2 session; None when there is no window."""
+    -> the new tab's iTerm2 session; None when there is no window. The session is appended to
+    `typed` the moment the line is sent, so a cancel after that still counts it as typed."""
     win = target_window(app, guid)
     if win is None:
         return None
@@ -411,6 +416,8 @@ async def new_in_app(app, line, guid):
     tab = await win.async_create_tab()
     s = tab.current_session or tab.sessions[0]
     await s.async_send_text(line + "\r")
+    if typed is not None:
+        typed.append(s)
     if before is not None and before.tab_id != tab.tab_id:
         try:
             await before.async_select(order_window_front=False)
@@ -477,7 +484,7 @@ def cmd_new(cfg, conn, a):
             return 2
     root = repo_root(cwd)
     why = new_refusal(name, root, prompt_file, prompt)
-    if not why and not family.strip_tags(name):
+    if not why and not family.strip_tags(name) and spawner_session():
         why = "the session name is only a parent tag"
     if not why and a.why is not None and has_control(a.why):
         why = "--why has a control character"
@@ -514,11 +521,12 @@ def cmd_new(cfg, conn, a):
         ledger.add_link(conn, child, parent, link["relation"], link["reason"], link["parent_title"], name=name)
 
     async def in_app(app):
-        s = await new_in_app(app, line, spawner_guid())
+        s = await new_in_app(app, line, spawner_guid(), typed)
         if s is None:
             print("cc-tabs: no iTerm2 window to open a tab in", file=sys.stderr)
             return 1
-        typed.append(s)
+        if not typed:
+            typed.append(s)
         if a.no_wait:
             print("typed `claude -n %s` into a new tab (%s)%s" % (shlex.quote(name), root, of))
             return 0
@@ -599,22 +607,26 @@ async def close_idle(cfg, conn, app, days, dry_run=False, out=print, now=None, o
     """-> tabs closed (or that would be). Each is re-checked right before it closes; close_refusal
     is the whole rule. The ledger row stays hibernated, so the picker and `wake` still reach it."""
     closing = await close_candidates(cfg, conn, app, days, now, only)
+    links = family.safe_links(conn) if closing else {}
+
+    def shown(row, width):
+        return activity.display_title(row, links.get(row["session_id"]), width)
     if dry_run:
         for _, _, row in closing:
-            out("  %s" % activity.display_title(row)[:70])
+            out("  %s" % shown(row, 70))
         out("would close %d tabs" % len(closing))
         return len(closing)
     closed = 0
     for tab, pane, row in closing:
         why = await close_recheck(cfg, conn, app, days, tab, pane, row)
         if why:
-            out("  kept %s: %s" % (activity.display_title(row)[:60], why))
+            out("  kept %s: %s" % (shown(row, 60), why))
             continue
         try:
             await pane["session"].async_close(force=True)
             closed += 1
         except Exception as exc:
-            out("  could not close %s: %s" % (activity.display_title(row)[:60], exc))
+            out("  could not close %s: %s" % (shown(row, 60), exc))
     out("closed %d tabs" % closed)
     return closed
 

@@ -224,6 +224,17 @@ class NewTab(unittest.TestCase):
     def test_no_window(self):
         self.assertIsNone(arun(T.new_in_app(FakeApp([]), "x", None)))
 
+    def test_typed_is_set_the_moment_the_line_is_sent(self):
+        mine = FakeWindow(["ME"])
+        mine.select_error = asyncio.CancelledError()
+        typed = []
+        with self.assertRaises(asyncio.CancelledError):
+            arun(T.new_in_app(FakeApp([mine]), "line", "ME", typed))
+        self.assertEqual([s.sent for s in typed], [["line\r"]])
+        typed = []
+        self.assertIsNone(arun(T.new_in_app(FakeApp([]), "x", None, typed)))
+        self.assertEqual(typed, [])
+
 
 class PromptsAndWait(TempEnv):
     def test_saved_prompt_is_private_and_old_ones_are_swept(self):
@@ -310,6 +321,28 @@ class PromptsAndWait(TempEnv):
         self.assertEqual(rc, 0)
         self.assertEqual(mine.tabs[-1].sessions[0].sent, [T.new_line(T.repo_root(self.tmp), "Stripe tax", pf) + "\r"])
         self.assertEqual(out, 'started sid-new "Stripe tax" in ttys200 (%s)\n' % T.repo_root(self.tmp))
+        self.assertEqual(ledger.all_links(self.conn), {})
+
+    def test_a_cancel_after_typing_keeps_the_link(self):
+        mine = FakeWindow(["ME"])
+        mine.select_error = asyncio.CancelledError()
+        parent = "aaaa1111-1111-4222-8333-444444444444"
+        with self.assertRaises(asyncio.CancelledError):
+            self._run_new(FakeApp([mine]), ["Bench run", "--cwd", self.tmp],
+                          {"CLAUDE_CODE_SESSION_ID": parent, "ITERM_SESSION_ID": "w0t0p0:ME"})
+        self.assertEqual(len(mine.tabs[-1].sessions[0].sent), 1)
+        [link] = ledger.all_links(self.conn).values()
+        self.assertEqual((link["parent_sid"], link["name"]), (parent, "Bench run ^aaaa1111"))
+
+    def test_a_cancel_before_typing_drops_the_link(self):
+        mine = FakeWindow(["ME"])
+
+        async def cancelled():
+            raise asyncio.CancelledError()
+        mine.async_create_tab = cancelled
+        with self.assertRaises(asyncio.CancelledError):
+            self._run_new(FakeApp([mine]), ["Bench run", "--cwd", self.tmp],
+                          {"CLAUDE_CODE_SESSION_ID": "aaaa1111-1111-4222-8333-444444444444"})
         self.assertEqual(ledger.all_links(self.conn), {})
 
     def test_cmd_new_refuses_before_opening_a_tab_and_reports_no_start(self):

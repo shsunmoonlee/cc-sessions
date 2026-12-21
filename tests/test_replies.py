@@ -246,10 +246,14 @@ class Cmd(TempEnv):
     def test_title_without_its_parent_tag(self):
         self.insert(session_id="77777777-2222-3333-4444-555555555555", title="Gamma bench ^aaaa1111",
                     transcript=self.path)
-        for target in ("gamma bench", "Gamma bench +deadbeef", "Gamma bench ^aaaa1111"):
+        for target in ("gamma bench", "Gamma bench ^aaaa1111", "Gamma bench +aaaa1111", "Gamma bench +AAAA1111"):
             rc, out, err = self.run_cmd(target, "--stdout")
             self.assertEqual(rc, 0, (target, err))
             self.assertTrue(out.startswith("# Gamma bench ^aaaa1111 (77777777)"), target)
+        # a tag naming another parent never matches (the same filter as peer)
+        rc, _, err = self.run_cmd("Gamma bench +deadbeef", "--stdout")
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown session", err)
         self.insert(session_id="88888888-2222-3333-4444-555555555555", title="Gamma bench +0123abcd")
         rc, _, err = self.run_cmd("gamma bench")
         self.assertEqual(rc, 2)

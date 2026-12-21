@@ -253,3 +253,38 @@ class ResumeNaming(Base):
         d = self.daemon()
         arun(d.wake(row))
         self.assertIn(("name", "G2", "crispy-spinning-leaf-d1"), d.tabs.calls)
+
+    def test_a_linked_child_wakes_and_resumes_with_its_tag_once(self):
+        ledger.add_link(self.conn, SID, "aaaa1111-1111-4222-8333-444444444444", "dependent")
+        row = self.hibernated([user("hi"), custom("Wake title")])
+        d = self.daemon()
+        self.assertEqual(arun(d.wake(row)), "resumed")
+        self.assertIn(("name", "G2", "Wake title +aaaa1111"), d.tabs.calls)
+        self.assertEqual(ledger.get(self.conn, SID)["title"], "Wake title")
+        self.conn.execute("DELETE FROM sessions WHERE session_id=?", (SID,))
+        self.hibernated([user("hi"), custom("Focus title +aaaa1111")])
+        s = FakeSession("G2", "ttys002")
+        arun(self.daemon().on_focus(s))
+        self.assertEqual(s.names, ["Focus title +aaaa1111"])
+
+    def test_resume_title_without_a_links_table_is_the_plain_title(self):
+        self.conn.execute("DROP TABLE links")
+        row = self.hibernated([user("hi"), custom("Wake title")])
+        d = self.daemon()
+        self.assertEqual(arun(d.wake(row)), "resumed")
+        self.assertIn(("name", "G2", "Wake title"), d.tabs.calls)
+
+    def test_an_unreadable_title_falls_back_to_the_tagged_ledger_title(self):
+        ledger.add_link(self.conn, SID, "aaaa1111-1111-4222-8333-444444444444", "independent")
+        row = self.hibernated([user("hi")])
+        d = self.daemon()
+
+        def boom(row, cfg):
+            raise OSError("unreadable")
+        orig = D.resolve_title
+        D.resolve_title = boom
+        try:
+            self.assertEqual(arun(d.resume_title(row)), "crispy-spinning-leaf-d1 ^aaaa1111")
+            self.assertEqual(arun(d.resume_title(dict(row, title=None))), "7a1b2c3d ^aaaa1111")
+        finally:
+            D.resolve_title = orig

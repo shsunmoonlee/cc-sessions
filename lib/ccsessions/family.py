@@ -9,6 +9,7 @@ its CHILD SESSIONS block; `children` and `parent` list the same from a shell.
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 
@@ -18,9 +19,9 @@ INDEPENDENT, DEPENDENT = "independent", "dependent"
 RELATIONS = (INDEPENDENT, DEPENDENT)
 SIGILS = {INDEPENDENT: "^", DEPENDENT: "+"}
 TRAILING_TAGS = re.compile(r"(?:(?:^|\s+)[\^+][0-9a-f]{8})+$", re.I)
-CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-TITLE_MAX = 100
+CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 HEAL_MAX = 3
+HEAL_TOTAL_MAX = 10
 NOT_STARTED_KEEP_S = 600
 HOOK_CAP = 10000
 PARENT_BLOCK_MAX = 12
@@ -37,20 +38,30 @@ def tag(link):
 
 
 def _own_tags(link):
-    return re.compile(r"(^|\s+)[\^+]%s(?=\s|$)" % re.escape(p8(link)), re.I)
+    """A ^/+ token naming this link's parent, after the start or any whitespace (Unicode: NBSP
+    and U+3000 too) and before whitespace or the end. A lookbehind, so a long whitespace run
+    costs linear time."""
+    return re.compile(r"(?<!\S)[\^+]%s(?=\s|$)" % re.escape(p8(link)), re.I)
 
 
 def base(title, link):
     """The title without this link's tag: the canonical token and any ^/+ token naming the same
-    parent, wherever they sit (a fork copy appends ' (Branch)', board a ' · date'). Without a
-    link the title is returned as it is."""
+    parent, wherever they sit (a fork copy appends ' (Branch)', board a ' · date'), each with the
+    whitespace before it. Without a link the title is returned as it is."""
     title = title or ""
     if not link or not p8(link):
         return title
-    rx = _own_tags(link)
-    if not rx.search(title):
+    out, pos = [], 0
+    for m in _own_tags(link).finditer(title):
+        start = m.start()
+        while start > pos and title[start - 1].isspace():
+            start -= 1
+        out.append(title[pos:start])
+        pos = m.end()
+    if not out:
         return title
-    return rx.sub("", title).strip()
+    out.append(title[pos:])
+    return "".join(out).strip()
 
 
 def tagged(title, link):
@@ -73,41 +84,83 @@ def fit(title, link, width):
     return base(title, link)[:room].rstrip() + tg
 
 
+def clean_text(text):
+    """Each run of control characters, with the whitespace on both sides of it, becomes one
+    space; other whitespace is kept. Linear in the length of `text`."""
+    parts = CONTROL.split(text)
+    if len(parts) == 1:
+        return text.strip()
+    last, kept = len(parts) - 1, []
+    for i, p in enumerate(parts):
+        if i:
+            p = p.lstrip()
+        if i < last:
+            p = p.rstrip()
+        if p:
+            kept.append(p)
+    return " ".join(kept)
+
+
+def safe_links(conn):
+    """{child_sid: link} for a display tag: {} on any ledger error, so a tag never aborts the
+    action that prints it."""
+    try:
+        return ledger.all_links(conn)
+    except sqlite3.Error:
+        return {}
+
+
 def title_repair(link, session_title):
     """The tagged title a hook should set as sessionTitle, None when nothing needs it: the
     payload's session_title (a non-empty string, else nothing) when it lacks the canonical tag.
-    Control characters are dropped and the result is at most TITLE_MAX characters. Never without
-    a link or a title that has words besides the tag. The registry name is not consulted: an
-    identical title never updates it (probe 5), only a different one does."""
+    A run of control characters (and the spaces around it) becomes one space; the user's words
+    are not shortened (the heal streak bounds a title Claude Code rejects). Never without a link
+    or a title that has words besides the tag. The registry name is not consulted: an identical
+    title never updates it (probe 5), only a different one does."""
     if not link or not p8(link):
         return None
     src = session_title.strip() if isinstance(session_title, str) else ""
     if not src or not base(src, link):
         return None
-    clean = CONTROL.sub("", src).strip()
+    clean = clean_text(src)
     if not base(clean, link):
         return None
-    want = fit(clean, link, TITLE_MAX)
+    want = tagged(clean, link)
     return want if src != want else None
 
 
 def prompt_title(conn, sid, payload):
     """UserPromptSubmit: the sessionTitle to return for a linked child, else None. An unlinked
-    session costs one indexed link lookup. A converged turn resets the link's heal_streak; each
-    emit counts one, and none is sent once HEAL_MAX are in a row (a title Claude Code ignores
-    or changes must not be sent on every turn)."""
+    session costs one indexed link lookup. Two bounds, so a title Claude Code ignores or rewrites
+    is never sent on every turn:
+    - heal_streak: emits in a row for the same session_title, at most HEAL_MAX. It resets on a
+      converged turn, on a prompt with no usable session_title, and when session_title differs
+      from the one the last heal answered (a later, different /rename heals after a capped run),
+      unless one of the two is a prefix of the other (a rewrite that adds or drops a tail).
+    - heal_total: every emit, at most HEAL_TOTAL_MAX, reset only by a converged turn (a
+      session_title that already carries the canonical tag)."""
     link = ledger.get_link(conn, sid)
     if not link:
         return None
-    want = title_repair(link, payload.get("session_title"))
+    if any(col not in link for col, _ in ledger.LINKS_ADDED):
+        ledger.ensure_family(conn)
+    src = payload.get("session_title")
+    want = title_repair(link, src)
     streak = link.get("heal_streak") or 0
+    total = link.get("heal_total") or 0
+    last = link.get("heal_input")
     if want is None:
-        if streak:
-            ledger.set_heal_streak(conn, sid, 0)
+        converged = isinstance(src, str) and bool(base(clean_text(src.strip()), link))
+        if converged and (streak or total or last is not None):
+            ledger.set_heal_streak(conn, sid, 0, None, total=0)
+        elif not converged and (streak or last is not None):
+            ledger.set_heal_streak(conn, sid, 0, None)
         return None
-    if streak >= HEAL_MAX:
+    if last is None or not (src.startswith(last) or last.startswith(src)):
+        streak = 0
+    if streak >= HEAL_MAX or total >= HEAL_TOTAL_MAX:
         return None
-    ledger.set_heal_streak(conn, sid, streak + 1)
+    ledger.set_heal_streak(conn, sid, streak + 1, src, total=total + 1)
     return want
 
 
@@ -121,6 +174,21 @@ def tags_of(text):
     """The trailing run of tags, lowercased and space-joined; "" when there is none."""
     m = TRAILING_TAGS.search((text or "").strip())
     return " ".join(m.group(0).split()).lower() if m else ""
+
+
+def tag_ids(text):
+    """The parent ids of the trailing run of tags, sigils dropped: "aaaa1111 deadbeef"."""
+    return " ".join(t[1:] for t in tags_of(text).split())
+
+
+def same_base(target, name):
+    """A lookup of `target` matches `name`: the same title without tags, and when the target
+    carries tags, a name with the same parent ids (either sigil) or with none."""
+    want = strip_tags(target).lower()
+    if not want or strip_tags(name).lower() != want:
+        return False
+    ids = tag_ids(target)
+    return not ids or tag_ids(name) in ("", ids)
 
 
 def shown_title(k):

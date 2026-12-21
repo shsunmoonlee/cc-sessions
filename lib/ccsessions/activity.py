@@ -6,7 +6,7 @@ import json
 import os
 import time
 
-from . import BUSY, HIBERNATED, IDLE, LIVE_STATES, WAITING, ledger, pending, procs
+from . import BUSY, HIBERNATED, IDLE, LIVE_STATES, WAITING, family, ledger, pending, procs
 from . import tabs as tabfile
 
 # A turn starting or ending. SessionStart and SessionEnd do not count: a tab opened or torn
@@ -355,8 +355,14 @@ def idle_estimate(conn, doc, days, now, guids_fn, cfg=None):
 
 # ------------------------------------------------------------------ picker
 
-def display_title(row):
-    return row.get("title") or os.path.basename(row.get("cwd") or "") or row["session_id"][:8]
+def display_title(row, link=None, width=None):
+    """The row's title (else its folder, else its 8-char id), tagged when `link` is its parent
+    link (family.tagged), in at most `width` characters with the tag kept (family.fit). Without
+    a link it is the plain title, cut at `width`."""
+    t = row.get("title") or os.path.basename(row.get("cwd") or "") or row["session_id"][:8]
+    if width is not None:
+        return family.fit(t, link, width)
+    return family.tagged(t, link) if link else t
 
 
 def resumable_rows(conn):
@@ -365,12 +371,13 @@ def resumable_rows(conn):
     return [r for r in rows if r.get("interactive") != 0]
 
 
-def find_rows(rows, events, group_of, pinned_of, live_guids):
-    """The picker's rows, newest first. No group is "", not null: the menu decodes this."""
-    out = []
+def find_rows(rows, events, group_of, pinned_of, live_guids, links=None):
+    """The picker's rows, newest first. No group is "", not null: the menu decodes this.
+    `links` ({child_sid: link}) tags a linked child's title."""
+    out, links = [], links or {}
     for r in rows:
         sid = r["session_id"]
-        out.append({"session_id": sid, "title": display_title(r), "activity": activity_time(r, events),
+        out.append({"session_id": sid, "title": display_title(r, links.get(sid)), "activity": activity_time(r, events),
                     "state": r.get("state"), "group": group_of(sid) or "", "pinned": bool(pinned_of(sid)),
                     "folder": os.path.basename((r.get("cwd") or "").rstrip("/")),
                     "tab_open": bool(live_guids) and r.get("iterm_guid") in live_guids})

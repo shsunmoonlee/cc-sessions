@@ -48,7 +48,7 @@ if _LIB and _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
 from ccsessions import (ENDED, EVICTING, HIBERNATED, IDLE, LIVE_STATES,  # noqa: E402
-                        PARKED_STATES, RESUMING, activity, config, ledger, pending, procs,
+                        PARKED_STATES, RESUMING, activity, config, family, ledger, pending, procs,
                         resumecmd, tabgroups, tabsort)
 from ccsessions import tabs as tab_snapshots  # noqa: E402
 
@@ -287,10 +287,29 @@ def resume_decision(row, guid, tty, now, last_fire, job, identity_alive):
     return None
 
 
-def zz_title(title):
+def tagged_clean(title, link, width=tab_snapshots.TITLE_MAX):
+    """The printable title in at most `width` characters, a linked child's ending with its
+    parent tag once. The tag comes off before clean_title, which would drop a non-printable
+    separator (tab, NBSP, U+3000) and glue the old tag to the title; family.fit then shortens
+    the title, never the tag. Without a link: clean_title(title)[:width]."""
+    return family.fit(tab_snapshots.clean_title(family.base(title, link)), link, width)
+
+
+def zz_title(title, link=None):
     """The name of a hibernated tab, the same for eviction and restore (fits TITLE_MAX whole,
     so set_name and the OSC title always carry the identical string)."""
-    return ("[zz] " + tab_snapshots.clean_title(title))[:tab_snapshots.TITLE_MAX]
+    head = "[zz] "
+    return head + tagged_clean(title, link, tab_snapshots.TITLE_MAX - len(head))
+
+
+def link_of(conn, sid):
+    """The parent link of `sid` (one primary-key lookup), None when it has none, the ledger
+    has no links table, or the read fails: a tag is never worth a failed tab step."""
+    try:
+        return ledger.get_link(conn, sid)
+    except sqlite3.Error as exc:
+        log.warning("link of %s unreadable: %s", sid[:8], exc)
+        return None
 
 
 def osc_title(name):
@@ -783,7 +802,8 @@ class Evictor(object):
         # jobName reads as a shell (resume_decision refuses any other job).
         # set_name alone can lose to the dead process's own title reset (an empty OSC 0): the
         # name also goes through the tty, after everything that process wrote
-        name = zz_title(title)
+        link = link_of(self.conn, row["session_id"])
+        name = zz_title(title, link)
         await self.tabs.set_name(guid, name)
         if not is_shell_job(job):
             log.warning("evict %s: tab is not at a shell after %.0fs (%s); named, nothing typed",
@@ -796,7 +816,7 @@ class Evictor(object):
                                     fallback=False)
             return False
         banner = "%s\r\n\x1b[2m[cc-sessions] %s: hibernated to free memory; transcript intact.\r\n" \
-                 "  press Enter to resume here\x1b[0m\r\n" % (TTY_RESET, tab_snapshots.clean_title(title))
+                 "  press Enter to resume here\x1b[0m\r\n" % (TTY_RESET, tagged_clean(title, link))
         if not self._still_hibernated(row, "before the banner"):
             return False
         await self.write_banner(sid, guid, row.get("tty"), held, banner + osc_title(name))
@@ -2094,19 +2114,22 @@ class Daemon(object):
         heal_titles(self.conn, rows, before_titles)
         return out
 
-    async def resume_title(self, row):
+    async def resume_title(self, row, link=False):
         """The tab name for a resumed session: resolve_title off the loop, then the healed
-        transcript path and title written back here."""
+        transcript path and title written back here. A linked child's name carries its parent
+        tag once (`link`: the row's link when the caller has read it, else read here)."""
         sid = row["session_id"]
+        if link is False:
+            link = link_of(self.conn, sid)
         before, before_title = {sid: row.get("transcript")}, {sid: row.get("title")}
         try:
             title = await self.off(resolve_title, row, self.cfg)
         except Exception:
             log.exception("title of %s unreadable", sid[:8])
-            return row.get("title") or sid[:8]
+            return family.tagged(row.get("title") or sid[:8], link)
         heal_transcripts(self.conn, [row], before)
         heal_titles(self.conn, [row], before_title)
-        return title
+        return family.tagged(title, link)
 
     async def pick(self, free, rows=None, explicit=False, exclude=(), policy_cfg=None, reason=None):
         """-> (outcome, session_id picked). Outcome None = nothing evicted (no candidate, or
@@ -2497,7 +2520,8 @@ class Daemon(object):
             if requested_at and time.time() - requested_at < TITLE_RETRY_S:
                 return REQUEST_RETRY
             return "tab is running %s" % job
-        name = zz_title(await self.resume_title(row))
+        link = link_of(self.conn, row["session_id"])
+        name = zz_title(await self.resume_title(row, link), link)
         if self.dry_run:
             log.info("DRY RUN would title %s %r", row["session_id"][:8], name)
             return "dry-run"

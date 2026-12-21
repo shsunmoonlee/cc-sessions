@@ -9,7 +9,7 @@ from unittest import mock
 
 from helpers import TempEnv, load_daemon, load_path, REPO
 
-from ccsessions import ledger, peer
+from ccsessions import family, ledger, peer
 
 D = load_daemon()
 T = load_path("cc_tabs_peer", os.path.join(REPO, "bin", "cc-tabs"))
@@ -137,6 +137,15 @@ class BaseName(Base):
         sid = "eeee5555-1111-4222-8333-444444444444"
         self.insert(session_id=sid, title="Renamed child", state="hibernated")
         self.assertEqual(peer.resolve(self.conn, "Renamed child ^deadbeef", self.reg()), ([sid], "name without its tag"))
+
+    def test_the_other_sigil_with_the_right_parent_matches(self):
+        for target in ("Bench run +aaaa1111", "bench run +AAAA1111"):
+            self.assertEqual(peer.resolve(self.conn, target, self.reg()), ([self.KID], "name without its tag"))
+        self.assertTrue(family.same_base("Bench run +aaaa1111", "Bench run ^aaaa1111"))
+        self.assertFalse(family.same_base("Bench run +deadbeef", "Bench run ^aaaa1111"))
+        self.assertTrue(family.same_base("Bench run ^deadbeef", "Bench run"))
+        self.assertTrue(family.same_base("Bench run", "Bench run +deadbeef"))
+        self.assertFalse(family.same_base("^aaaa1111", "Bench run ^aaaa1111"))
 
     def test_a_hibernated_title_matches_too(self):
         sid = "aaaaaaaa-1111-4222-8333-444444444444"
@@ -451,7 +460,7 @@ class SpawnTitle(TempEnv):
             async def async_get_variable(self, name):
                 return "/dev/ttys200"
 
-        async def made(app, line, guid):
+        async def made(app, line, guid, typed=None):
             return S()
         a = T.build_parser().parse_args(["new", "Stripe tax", "--prompt", "hello", "--cwd", self.tmp])
         with mock.patch.object(T, "iterm_running", return_value=True), \

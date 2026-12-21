@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -14,7 +15,7 @@ from unittest import mock
 
 from helpers import REPO, TempEnv, assistant, load_daemon, load_path, user
 
-from ccsessions import activity, cli, ledger, procs, restore, tabgroups
+from ccsessions import activity, cli, family, ledger, procs, restore, tabgroups
 from ccsessions import tabs as tabfile
 
 D = load_daemon()
@@ -1171,6 +1172,15 @@ class Sort(ToolEnv):
         self.assertIn("newer", self.lines[0])
         self.assertIn("*", self.lines[0])
 
+    def test_dry_run_tags_a_linked_row(self):
+        win = Window([tab(1), tab(2)], current=None)
+        self.live("a", 1, started_at=100.0, title="older")
+        self.live("b", 2, started_at=500.0, title="newer")
+        ledger.add_link(self.conn, "b", "aaaa1111-1111-4222-8333-444444444444", "dependent")
+        self.do_sort(win, dry_run=True)
+        self.assertIn(" newer +aaaa1111", self.lines[0])
+        self.assertTrue(self.lines[1].endswith(" older"), self.lines[1])
+
     def test_already_sorted_makes_no_call(self):
         win = Window([tab(1), tab(2)])
         self.live("a", 1, started_at=500.0)
@@ -1464,6 +1474,15 @@ class CloseIdle(ToolEnv):
         self.assertCloses()
         self.assertEqual(ledger.get(self.conn, "h")["state"], "hibernated")
         self.assertEqual(self.lines[-1], "closed 1 tabs")
+
+    def test_dry_run_tags_a_linked_child_and_leaves_others(self):
+        self.row(title="old work")
+        self.assertEqual(self.run_close(dry_run=True), 1)
+        self.assertEqual(self.lines[0], "  old work")
+        ledger.add_link(self.conn, "h", "aaaa1111-1111-4222-8333-444444444444", "independent")
+        self.lines = []
+        self.assertEqual(self.run_close(dry_run=True), 1)
+        self.assertEqual(self.lines[0], "  old work ^aaaa1111")
 
     def test_dry_run_prints_titles_and_closes_nothing(self):
         self.row(title="old work")
@@ -2521,3 +2540,122 @@ class TranscriptActivity(TempEnv):
         noise = [self.typed(20, "<ide_opened_file>x</ide_opened_file>"),
                  self.typed(21, "WorktreeCreate hook failed: x")]
         self.assertEqual(activity.last_work_time(self.write(self.reply(2), *noise)), self.epoch(2))
+
+
+# ------------------------------------------------------------------ parent tags in listings
+
+PARENT = "aaaa1111-1111-4222-8333-444444444444"
+
+
+class FindTags(ToolEnv):
+    def find_out(self):
+        out = io.StringIO()
+        with mock.patch.object(restore, "iterm_guids", lambda: set()), contextlib.redirect_stdout(out):
+            self.assertEqual(T.cmd_find(self.cfg, self.conn, mock.Mock(json=False)), 0)
+        return out.getvalue()
+
+    def test_unlinked_titles_are_byte_identical(self):
+        for row in ({"session_id": "abcdefghijkl", "title": "x" * 90},
+                    {"session_id": "abcdefghijkl", "title": None, "cwd": "/x/repo"},
+                    {"session_id": "abcdefghijkl", "title": "Refund +20251221"}):
+            plain = row.get("title") or os.path.basename(row.get("cwd") or "") or row["session_id"][:8]
+            self.assertEqual(activity.display_title(row), plain)
+            self.assertEqual(activity.display_title(row, None, 60), plain[:60])
+        self.hibernated("h", 1, title="plain one " + "z" * 80, started_at=50.0)
+        self.assertEqual(self.rows_title(), "plain one " + "z" * 80)
+        line = self.find_out().splitlines()[0]
+        self.assertIn(("plain one " + "z" * 80)[:60] + "  ", line)
+
+    def rows_title(self):
+        return T.find_data(self.cfg, self.conn, set())[0]["title"]
+
+    def test_a_linked_child_is_tagged_in_text_and_json(self):
+        self.hibernated("h", 1, title="Bench run", started_at=50.0)
+        ledger.add_link(self.conn, "h", PARENT, "independent")
+        self.assertEqual(self.rows_title(), "Bench run ^aaaa1111")
+        self.assertIn(" Bench run ^aaaa1111  ", self.find_out())
+
+    def test_already_tagged_is_not_doubled_and_a_long_title_keeps_the_tag(self):
+        self.hibernated("h", 1, title="Bench run +aaaa1111", started_at=50.0)
+        ledger.add_link(self.conn, "h", PARENT, "dependent")
+        self.assertEqual(self.rows_title(), "Bench run +aaaa1111")
+        self.conn.execute("UPDATE sessions SET title=?", ("w" * 90,))
+        line = self.find_out().splitlines()[0]
+        self.assertIn(" " + "w" * 50 + " +aaaa1111  ", line)
+        self.assertEqual(activity.display_title(ledger.get(self.conn, "h"), ledger.get_link(self.conn, "h"), 60),
+                         "w" * 50 + " +aaaa1111")
+
+    def test_a_missing_links_table_lists_plain_titles(self):
+        self.hibernated("h", 1, title="Bench run", started_at=50.0)
+        self.conn.execute("DROP TABLE links")
+        self.assertEqual(self.rows_title(), "Bench run")
+        self.assertIn(" Bench run  ", self.find_out())
+
+
+class RestoreTags(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(restore, "iterm_guids", lambda: set())
+        p.start()
+        self.addCleanup(p.stop)
+        self.lines = []
+
+    def dry_run(self):
+        self.lines = []
+        self.assertEqual(restore.run(self.cfg, self.conn, out=self.lines.append, dry_run=True), 0)
+        return [l for l in self.lines if l.startswith("  ")]
+
+    def test_dry_run_lists_a_linked_child_tagged_and_others_as_before(self):
+        self.insert(session_id="dead", pid=None, cwd=self.tmp, title="Bench run")
+        self.insert(session_id="other", pid=None, cwd=self.tmp, title="y" * 70)
+        self.snapshot_file(["dead", "other"])
+        before = self.dry_run()
+        self.assertTrue(any(l.endswith("  Bench run") for l in before), before)
+        self.assertTrue(any(l.endswith("  " + "y" * 50) for l in before), before)
+        ledger.add_link(self.conn, "dead", PARENT, "independent")
+        after = self.dry_run()
+        self.assertTrue(any(l.endswith("  Bench run ^aaaa1111") for l in after), after)
+        self.assertEqual([l for l in after if "other" in l], [l for l in before if "other" in l])
+
+    def test_shown_title(self):
+        link = {"parent_sid": PARENT, "relation": "dependent"}
+        self.assertEqual(restore.shown_title({"session_id": "s", "title": "z" * 70}, {}), "z" * 50)
+        self.assertEqual(restore.shown_title({"session_id": "s", "title": None}, {}), "")
+        got = restore.shown_title({"session_id": "s", "title": "z" * 70}, {"s": link})
+        self.assertEqual(got, "z" * 40 + " +aaaa1111")
+        self.assertEqual(restore.shown_title({"session_id": "s", "title": got}, {"s": link}), got)
+
+    def test_a_missing_links_table_lists_plain_titles(self):
+        self.insert(session_id="dead", pid=None, cwd=self.tmp, title="Bench run")
+        self.snapshot_file(["dead"])
+        self.conn.execute("DROP TABLE links")
+        self.assertTrue(any(l.endswith("  Bench run") for l in self.dry_run()), self.lines)
+
+
+class TolerantLinkReads(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(restore, "iterm_guids", lambda: set())
+        p.start()
+        self.addCleanup(p.stop)
+        self.lines = []
+
+    dry_run = RestoreTags.dry_run
+
+    def test_a_ledger_error_on_the_link_read_never_aborts_the_listing(self):
+        self.insert(session_id="dead", pid=None, cwd=self.tmp, title="Bench run")
+        self.snapshot_file(["dead"])
+        ledger.add_link(self.conn, "dead", PARENT, "independent")
+        with mock.patch.object(ledger, "all_links", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertTrue(any(l.endswith("  Bench run") for l in self.dry_run()), self.lines)
+            self.assertEqual(family.safe_links(self.conn), {})
+
+    def test_find_reads_the_links_once(self):
+        self.insert(session_id="h", tty="ttys001", pid=None, state="hibernated", title="Bench run")
+        ledger.add_link(self.conn, "h", PARENT, "independent")
+        out = io.StringIO()
+        with mock.patch.object(ledger, "all_links", wraps=ledger.all_links) as reads, \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(T.cmd_find(self.cfg, self.conn, mock.Mock(json=False)), 0)
+        self.assertEqual(reads.call_count, 1)
+        self.assertIn(" Bench run ^aaaa1111  ", out.getvalue())
