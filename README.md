@@ -246,15 +246,17 @@ the link to the ledger's `links` table before the tab opens, and types
 the parent and how to report (DONE or BLOCKED by SendMessage to the parent's 8-char id) are
 appended to a copy of the first prompt; the caller's prompt file is not changed, and with no
 prompt nothing is added. It warns when the parent already has a child with the same name that has
-not ended. Run from a plain shell, with no such variable, nothing is linked and the line is what
-it always was.
+not ended, and refuses a name that is only a parent tag. Run from a plain shell, with no such
+variable, nothing is linked and the line is what it always was (a name like `+20251221` too).
 
-The link is the truth and the tag a rendering of it: `status`, `children` and the hook render the
-tag from the link wherever the title lost it, and `status` shortens a long title before its tag.
-`cc-sessions peer` and `replies` also match a name or title without its tag (exact matches first;
-several matches are listed as ambiguous; a target that carries a tag matches only names with that
-tag or none). Search for a tagged name with fixed strings (`rg -F`):
-`^` and `+` are regex characters.
+The link is the truth and the tag a rendering of it, once, wherever the title lost it: `status`,
+`children`, the hook, `cc-tabs find` (and its JSON), `cc-tabs sort --dry-run` and `close-idle`
+output, `restore` listings, and the daemon's `[zz] <title> ^<parent8>` tab name and banner at
+hibernate and restore, and the tab name at wake. A long title is shortened before its tag. An
+unlinked session renders exactly as before. `cc-sessions peer` and `replies` also match a name or
+title without its tag (exact matches first; several matches are listed as ambiguous; a target that
+carries a tag matches only names with the same parent id, either sigil, or none). Search for a
+tagged name with fixed strings (`rg -F`): `^` and `+` are regex characters.
 
 `family-hook` gives a child a PARENT SESSION block (parent id, title and state, why, relation, how
 to report, the chain up to 4 levels) and a parent a CHILD SESSIONS block (its 12 newest children
@@ -269,15 +271,20 @@ family gets no output. Wire it with no matcher:
 **Rename repair.** A child renamed by hand (`/rename`) without its tag gets it back at its next
 turn: a typed prompt, or a message from another session. Then `cc-sessions hook UserPromptSubmit`
 prints one line, `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "sessionTitle":
-"<title> ^<parent8>"}}`, when the payload's `session_title` lacks the tag (control characters
-dropped, at most 100 characters), which renames the session, its tab and its ListAgents name at
-once. A title that already carries the tag, an unlinked session and a payload without a title get
-no output, and after 3 such lines in a row with no turn that already carried the tag it stops
-until one does, so a title Claude Code does not take is never sent on every turn. Nothing heals
+"<title> ^<parent8>"}}`, when the payload's `session_title` lacks the tag (each run of control
+characters becomes one space; the title is not shortened), which renames the session, its tab and
+its ListAgents name at once. A title that already carries the tag, an unlinked session and a
+payload without a title get no output. After 3 such lines in a row for the same `session_title`
+it stops, so a title Claude Code does not take is never sent on every turn. That count resets on
+a turn whose title already carries the tag, on a prompt with no usable `session_title`, and when
+`session_title` differs from the one it last answered (not when one is a prefix of the other), so
+a later, different `/rename` heals. Whatever that count says, at most 10 lines are sent until a
+turn whose title already carries the tag, so a rewrite that keeps changing the title stops too. Nothing heals
 at session start: a title set there leaves the registry name stale. Every hook event also records
 the payload's `session_title` as the ledger title, so the title column follows hand renames.
 
-The table is additive: the schema version is unchanged and code without it ignores it.
+The table is additive: the schema version is unchanged and code without it ignores it. A column
+added later (`heal_input`, `heal_total`) is added to an existing table the first time it is needed.
 
 ### restore
 

@@ -154,10 +154,125 @@ class SameNameAsRestore(Base):
         rt.tty_now = "ttys001"
         d.tabs = rt
 
-        async def title(r):
+        async def title(r, link=False):
             return DIRTY
         d.resume_title = title
         self.assertEqual(arun(d.title_tab(row, time.time())), "titled")
         self.assertEqual(self.names(rt), [evicted])
         self.assertEqual(self.injected(rt), [osc(evicted)])
         self.assertEqual(evicted, D.zz_title(DIRTY))
+
+
+PARENT = "aaaa1111-1111-4222-8333-444444444444"
+
+
+class FamilyTags(Base):
+    """A linked child's [zz] name and banner carry its parent tag once; an unlinked one is
+    exactly as before."""
+
+    def link(self, relation="independent"):
+        ledger.add_link(self.conn, "s1", PARENT, relation)
+
+    def test_unlinked_zz_title_is_unchanged(self):
+        for t in ("Title", DIRTY, "x" * 5000, "Bench ^aaaa1111", ""):
+            self.assertEqual(D.zz_title(t), ("[zz] " + tabfile.clean_title(t))[:tabfile.TITLE_MAX], t)
+        tabs = self.evict(["zsh"])
+        self.assertEqual(self.names(tabs), ["[zz] Title"])
+        self.assertTrue(self.writes[0].endswith(osc("[zz] Title")))
+
+    def test_linked_child_is_tagged_through_osc_and_set_name(self):
+        self.link()
+        tabs = self.evict(["zsh"], title="Bench run")
+        self.assertEqual(self.names(tabs), ["[zz] Bench run ^aaaa1111"])
+        self.assertTrue(self.writes[0].endswith(osc("[zz] Bench run ^aaaa1111")))
+        self.assertIn(b"Bench run ^aaaa1111: hibernated", self.writes[0])
+
+    def test_not_at_a_shell_the_title_is_tagged_too(self):
+        self.link("dependent")
+        tabs = self.evict(["vim"], title="Slice one")
+        self.assertEqual(self.names(tabs), ["[zz] Slice one +aaaa1111"])
+        self.assertEqual(self.writes, [procs.TTY_ABORT.encode() + osc("[zz] Slice one +aaaa1111")])
+
+    def test_an_already_tagged_title_is_not_doubled(self):
+        self.link()
+        tabs = self.evict(["zsh"], title="Bench run ^aaaa1111")
+        self.assertEqual(self.names(tabs), ["[zz] Bench run ^aaaa1111"])
+        self.assertEqual(D.zz_title("Bench ^aaaa1111 run", {"parent_sid": PARENT, "relation": "independent"}),
+                         "[zz] Bench run ^aaaa1111")
+
+    def test_a_long_title_keeps_the_tag_within_the_cap(self):
+        name = D.zz_title("y" * 5000, {"parent_sid": PARENT, "relation": "independent"})
+        self.assertEqual(len(name), tabfile.TITLE_MAX)
+        self.assertTrue(name.startswith("[zz] y") and name.endswith("y ^aaaa1111"), name)
+
+    def test_a_missing_links_table_means_no_tag_and_no_error(self):
+        self.conn.execute("DROP TABLE links")
+        tabs = self.evict(["zsh"], title="Bench run")
+        self.assertEqual(self.names(tabs), ["[zz] Bench run"])
+        self.assertIsNone(D.link_of(self.conn, "s1"))
+
+    def test_title_tab_is_tagged_like_the_eviction(self):
+        self.link()
+        tabs = self.evict(["zsh"], title="Bench run")
+        evicted = self.names(tabs)[0]
+        row = ledger.get(self.conn, "s1")
+        d = D.Daemon(self.cfg, self.conn, None, None, False)
+        rt = FakeTabs(["zsh"])
+        rt.tty_now = "ttys001"
+        d.tabs = rt
+        self.assertEqual(arun(d.title_tab(row, time.time())), "titled")
+        self.assertEqual(self.names(rt), [evicted])
+        self.assertEqual(self.injected(rt), [osc("[zz] Bench run ^aaaa1111")])
+        self.assertEqual(ledger.get(self.conn, "s1")["title"], "Bench run")
+
+    def title_tab_name(self, row):
+        d = D.Daemon(self.cfg, self.conn, None, None, False)
+        rt = FakeTabs(["zsh"])
+        rt.tty_now = "ttys001"
+        d.tabs = rt
+        self.assertEqual(arun(d.title_tab(row, time.time())), "titled")
+        return self.names(rt)[0]
+
+    def separator_case(self, sep):
+        """Eviction and title_tab give the identical single-tag name for a title whose
+        separator before the tag is not printable."""
+        self.link()
+        title = "Bench" + sep + "^aaaa1111"
+        tabs = self.evict(["zsh"], title=title)
+        self.assertEqual(self.names(tabs), ["[zz] Bench ^aaaa1111"])
+        self.assertIn(b"Bench ^aaaa1111: hibernated", self.writes[0])
+        row = ledger.get(self.conn, "s1")
+        row["title"] = title
+        self.assertEqual(self.title_tab_name(row), "[zz] Bench ^aaaa1111")
+        self.assertEqual(D.zz_title(title, ledger.get_link(self.conn, "s1")), "[zz] Bench ^aaaa1111")
+
+    def test_nbsp_separator(self):
+        self.separator_case("\u00a0")
+
+    def test_tab_separator(self):
+        self.separator_case("\t")
+
+    def test_newline_separator(self):
+        self.separator_case("\n")
+
+    def test_ideographic_space_separator(self):
+        self.separator_case("\u3000")
+
+    def test_the_banner_keeps_the_tag_on_a_long_title(self):
+        self.link()
+        self.evict(["zsh"], title="w" * 5000)
+        banner = self.writes[0][:self.writes[0].rindex(b"\x1b]0;")]
+        line = [l for l in banner.split(b"\r\n") if b"hibernated to free memory" in l][0]
+        self.assertIn(b"w ^aaaa1111: hibernated", line)
+        self.assertEqual(D.tagged_clean("w" * 5000, None), "w" * tabfile.TITLE_MAX)
+
+    def test_a_locked_ledger_on_the_link_read_still_prepares_the_tab(self):
+        self.link()
+        with mock.patch.object(ledger, "get_link", side_effect=D.sqlite3.OperationalError("database is locked")), \
+                self.assertLogs("cc-sessions", "WARNING") as logs:
+            tabs = self.evict(["zsh"], title="Bench run")
+        self.assertEqual(self.names(tabs), ["[zz] Bench run"])
+        self.assertTrue(self.writes[0].endswith(osc("[zz] Bench run")))
+        self.assertTrue(any("link of s1 unreadable" in m for m in logs.output), logs.output)
+        with mock.patch.object(ledger, "get_link", side_effect=D.sqlite3.DatabaseError("file is not a database")):
+            self.assertIsNone(D.link_of(self.conn, "s1"))

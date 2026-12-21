@@ -93,13 +93,14 @@ class Tags(TempEnv):
             self.assertIsNone(family.title_repair(IND, bad), bad)
         self.assertIsNone(family.title_repair(None, "x"))
 
-    def test_title_repair_cleans_and_caps(self):
-        self.assertEqual(family.title_repair(IND, "a\tb\x1b[31m c\x7f"), "ab[31m c ^aaaa1111")
+    def test_title_repair_spaces_control_runs_and_keeps_every_word(self):
+        self.assertEqual(family.title_repair(IND, "a\tb\x1b[31m c\x7f"), "a b [31m c ^aaaa1111")
+        self.assertEqual(family.title_repair(IND, "a \x00\x01 \x02b"), "a b ^aaaa1111")
+        self.assertEqual(family.title_repair(IND, "a\nb"), "a b ^aaaa1111")
         self.assertIsNone(family.title_repair(IND, "\x07"))
         long = "word " * 40
         got = family.title_repair(IND, long)
-        self.assertLessEqual(len(got), family.TITLE_MAX)
-        self.assertTrue(got.endswith(" ^aaaa1111"))
+        self.assertEqual(got, long.strip() + " ^aaaa1111")
         self.assertIsNone(family.title_repair(IND, got))
 
     def test_title_repair_fixed_point(self):
@@ -107,6 +108,29 @@ class Tags(TempEnv):
             want = family.title_repair(IND, t)
             self.assertIsNotNone(want, t)
             self.assertIsNone(family.title_repair(IND, want), t)
+
+    def test_any_unicode_whitespace_separates_the_tag(self):
+        for sep in ("\u00a0", "\t", "\n", "\u3000", "  \u00a0 "):
+            self.assertEqual(family.base("Bench" + sep + "^aaaa1111", IND), "Bench", repr(sep))
+            self.assertEqual(family.tagged("Bench" + sep + "^aaaa1111", IND), "Bench ^aaaa1111", repr(sep))
+            self.assertEqual(family.base("Bench" + sep + "^aaaa1111" + sep + "run", IND), "Bench" + sep + "run")
+        self.assertEqual(family.base("Bench^aaaa1111", IND), "Bench^aaaa1111")
+
+    def test_long_whitespace_runs_are_linear(self):
+        start = time.time()
+        for text in (" " * 20000, "a" + " " * 20000 + "b", "a" + " " * 20000 + "\x01" + " " * 20000 + "b",
+                     "a" + "\t " * 20000 + "b"):
+            family.clean_text(text)
+            family.title_repair(IND, text)
+            family.base(text, IND)
+        self.assertLess(time.time() - start, 1.0)
+        self.assertEqual(family.clean_text("a" + " " * 20000 + "\x01" + " " * 20000 + "b"), "a b")
+        self.assertEqual(family.clean_text("a  b"), "a  b")
+        self.assertIsNone(family.title_repair(IND, "a  b ^aaaa1111"))
+
+    def test_tag_ids_drop_the_sigils(self):
+        self.assertEqual(family.tag_ids("Bench run ^aaaa1111 +DEADBEEF"), "aaaa1111 deadbeef")
+        self.assertEqual(family.tag_ids("Refund +20251221 batch"), "")
 
     def test_strip_tags_takes_only_a_trailing_run(self):
         self.assertEqual(family.strip_tags("Bench run ^aaaa1111"), "Bench run")
@@ -378,7 +402,7 @@ class Spawn(TempEnv):
         a = T.build_parser().parse_args(["new"] + argv)
         out, err = io.StringIO(), io.StringIO()
 
-        async def fake(app, line, guid):
+        async def fake(app, line, guid, typed=None):
             return (made or self.made)(app, line, guid)
         with mock.patch.object(T, "iterm_running", return_value=True), \
                 mock.patch.object(T, "new_in_app", fake), \
@@ -506,6 +530,14 @@ class Spawn(TempEnv):
         self.assertIn('cc-tabs: warning: aaaa1111 already has a live child named "bench run +aaaa1111" '
                       "(0ld00000, hibernated)", err)
 
+    def test_a_tag_only_name_without_a_parent_is_typed_as_before(self):
+        rc, _, err = self.run_new(["+20251221", "--cwd", self.tmp], env={"CLAUDE_CODE_SESSION_ID": ""},
+                                  made=lambda app, line, guid: self.typed.append(line) or FakeSession())
+        self.assertNotIn("only a parent tag", err)
+        [line] = self.typed
+        self.assertEqual(line, T.new_line(T.repo_root(self.tmp), "+20251221", None))
+        self.assertEqual(ledger.all_links(self.conn), {})
+
     def test_refusals_keep_working(self):
         rc, _, err = self.run_new(["x", "--prompt", "- step", "--cwd", self.tmp])
         self.assertEqual(rc, 2)
@@ -520,3 +552,117 @@ class Spawn(TempEnv):
             self.assertIn("only a parent tag", err)
         self.assertEqual(self.typed, [])
         self.assertEqual(ledger.all_links(self.conn), {})
+
+
+class HealStreak(TempEnv):
+    """dotclaude#539 B: the streak caps an identical title Claude Code ignores, and resets when
+    session_title changes, on a converged turn, or with no usable session_title."""
+
+    def setUp(self):
+        super().setUp()
+        ledger.add_link(self.conn, C, P, "independent")
+
+    def heal(self, title):
+        payload = {} if title is None else {"session_title": title}
+        return family.prompt_title(self.conn, C, payload)
+
+    def link(self):
+        return ledger.get_link(self.conn, C)
+
+    def test_a_different_rename_heals_after_a_capped_run(self):
+        for _ in range(family.HEAL_MAX):
+            self.assertEqual(self.heal("Stuck"), "Stuck ^aaaa1111")
+        self.assertIsNone(self.heal("Stuck"))
+        self.assertEqual((self.link()["heal_streak"], self.link()["heal_input"]), (3, "Stuck"))
+        self.assertEqual(self.heal("Other name"), "Other name ^aaaa1111")
+        self.assertEqual((self.link()["heal_streak"], self.link()["heal_input"]), (1, "Other name"))
+        self.assertEqual(self.heal("Other name"), "Other name ^aaaa1111")
+        self.assertEqual(self.heal("Other name"), "Other name ^aaaa1111")
+        self.assertIsNone(self.heal("Other name"))
+
+    def test_converged_and_no_title_reset(self):
+        self.heal("Stuck")
+        self.assertIsNone(self.heal("Stuck ^aaaa1111"))
+        self.assertEqual((self.link()["heal_streak"], self.link()["heal_input"]), (0, None))
+        self.heal("Stuck")
+        for bad in (None, "", "^aaaa1111"):
+            self.heal("Stuck")
+            self.assertIsNone(self.heal(bad))
+            self.assertEqual((self.link()["heal_streak"], self.link()["heal_input"]), (0, None), bad)
+
+    def test_a_links_table_from_1a_gets_the_column_once(self):
+        self.conn.execute("DROP TABLE links")
+        self.conn.execute("""CREATE TABLE links(child_sid TEXT PRIMARY KEY, parent_sid TEXT NOT NULL,
+          relation TEXT NOT NULL, reason TEXT, created_at REAL, parent_title TEXT, title_want TEXT,
+          closed_at REAL, closed_how TEXT, name TEXT, heal_streak INTEGER DEFAULT 0)""")
+        self.conn.execute("INSERT INTO links(child_sid, parent_sid, relation, heal_streak) VALUES (?,?,?,3)",
+                          (C, P, "independent"))
+        self.assertNotIn("heal_input", self.link())
+        self.assertEqual(self.heal("Renamed"), "Renamed ^aaaa1111")
+        self.assertEqual((self.link()["heal_streak"], self.link()["heal_input"]), (1, "Renamed"))
+        ledger.ensure_family(self.conn)
+        ledger.ensure_family(self.conn)
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(links)")]
+        self.assertEqual(cols.count("heal_input"), 1)
+
+    def test_a_missing_links_table_is_silent(self):
+        self.conn.execute("DROP TABLE links")
+        self.assertIsNone(self.heal("Anything"))
+
+    def simulate(self, first, rewrite, turns=40):
+        """`turns` prompts where Claude Code applies each sessionTitle through `rewrite`."""
+        title, emits = first, 0
+        for _ in range(turns):
+            want = self.heal(title)
+            if want is not None:
+                emits += 1
+                title = rewrite(want)
+        return emits
+
+    def test_a_suffix_appending_rewrite_stops_within_the_total_cap(self):
+        self.assertLessEqual(self.simulate("Bench", lambda w: w + " (Branch)"), family.HEAL_TOTAL_MAX)
+        self.assertEqual(self.link()["heal_total"], family.HEAL_TOTAL_MAX)
+
+    def test_a_prefix_adding_rewrite_stops_within_the_total_cap(self):
+        self.assertLessEqual(self.simulate("Bench", lambda w: "x " + family.base(w, IND)), family.HEAL_TOTAL_MAX)
+        self.assertEqual(self.link()["heal_total"], family.HEAL_TOTAL_MAX)
+
+    def test_a_sigil_dropping_rewrite_stops_within_the_cap(self):
+        self.assertLessEqual(self.simulate("Bench", lambda w: w.replace("^", "")), family.HEAL_MAX)
+
+    def test_verbatim_apply_converges_in_one(self):
+        self.assertEqual(self.simulate("Bench", lambda w: w), 1)
+        self.assertEqual((self.link()["heal_streak"], self.link()["heal_total"]), (0, 0))
+
+    def test_a_converged_turn_lifts_the_total_cap(self):
+        self.simulate("Bench", lambda w: w + " (Branch)")
+        self.assertIsNone(self.heal("Fresh name"))
+        self.assertIsNone(self.heal("Fresh name ^aaaa1111"))
+        self.assertEqual(self.link()["heal_total"], 0)
+        self.assertEqual(self.heal("Fresh name"), "Fresh name ^aaaa1111")
+
+    def test_no_usable_title_keeps_the_total(self):
+        self.heal("Bench")
+        self.heal(None)
+        self.assertEqual((self.link()["heal_streak"], self.link()["heal_total"]), (0, 1))
+
+    def test_the_duplicate_column_race_is_harmless(self):
+        conn = self.conn
+
+        class Racing(object):
+            """A second writer added the column between our table_info and our ALTER."""
+            def execute(self, sql, *args):
+                if sql.startswith("PRAGMA table_info"):
+                    return [r for r in conn.execute(sql, *args) if r[1] != "heal_total"]
+                return conn.execute(sql, *args)
+        ledger.ensure_family(Racing())
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(links)")]
+        self.assertEqual(cols.count("heal_total"), 1)
+
+        class Broken(Racing):
+            def execute(self, sql, *args):
+                if sql.startswith("ALTER"):
+                    raise ledger.sqlite3.OperationalError("database is locked")
+                return Racing.execute(self, sql, *args)
+        with self.assertRaises(ledger.sqlite3.OperationalError):
+            ledger.ensure_family(Broken())

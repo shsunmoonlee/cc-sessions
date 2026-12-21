@@ -274,10 +274,9 @@ class PromptTitleHeal(TempEnv):
         self.assertEqual(self.emitted(self.prompt("Bench +aaaa1111")), "Bench ^aaaa1111")
 
     def test_control_characters_and_length(self):
-        self.assertEqual(self.emitted(self.prompt("a\x1b]0;b\x07c")), "a]0;bc ^aaaa1111")
+        self.assertEqual(self.emitted(self.prompt("a\x1b]0;b\x07c")), "a ]0;b c ^aaaa1111")
         got = self.emitted(self.prompt("z" * 250))
-        self.assertEqual(len(got), 100)
-        self.assertTrue(got.endswith("z ^aaaa1111"))
+        self.assertEqual(got, "z" * 250 + " ^aaaa1111")
 
     def test_unlinked_and_missing_table_are_silent(self):
         other = "cccc3333-1111-4222-8333-444444444444"

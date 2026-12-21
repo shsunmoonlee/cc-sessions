@@ -23,7 +23,7 @@ import re
 import subprocess
 import time
 
-from . import PARKED_STATES, SUPERSEDED, procs, resumecmd
+from . import PARKED_STATES, SUPERSEDED, family, procs, resumecmd
 from . import tabs as tabfile
 
 CLUSTER_ANCHOR_S = 300
@@ -317,6 +317,11 @@ def open_tabs(tabs, progress):
             raise RuntimeError("iTerm2 did not report a window id")
 
 
+def shown_title(r, links, width=50):
+    """A listing's title: tagged for a linked child (family.fit keeps the tag), else cut."""
+    return family.fit(r.get("title") or "", links.get(r["session_id"]), width)
+
+
 def select_first_tab(window):
     _osascript('tell application "iTerm2"\ntell window id %d\ntell first tab to select\n'
                "end tell\nend tell\n" % window, BATCH_TIMEOUT_MARGIN_S)
@@ -490,10 +495,11 @@ def _run_snapshot(cfg, conn, auto, dry_run, snapshot, out, after_open=None):
             tabfile.mark_consumed(path)
         out("nothing to restore")
         return 0
+    links = family.safe_links(conn)
     for r, run_it in plan:
         note = "  (worktree will be rebuilt)" if not os.path.isdir(r["cwd"]) else ""
         out("  %s %s  %s  %s%s" % ("open " if run_it else "typed", r["session_id"][:8], r["cwd"],
-                                  (r.get("title") or "")[:50], note))
+                                  shown_title(r, links), note))
     from_time = tabfile.when(snap["taken_at"])
     if dry_run:
         out("dry-run: would open %d tabs (%d running, %d typed) from %s" % (
@@ -646,10 +652,11 @@ def run(cfg, conn, auto=False, dry_run=False, limit=None, include_hibernated=Fal
         return 1
     def note(r):
         return "  (worktree will be rebuilt)" if not os.path.isdir(r["cwd"]) else ""
+    links = family.safe_links(conn)
     for r in runs:
-        out("  open  %s  %s  %s%s" % (r["session_id"][:8], r["cwd"], (r.get("title") or "")[:50], note(r)))
+        out("  open  %s  %s  %s%s" % (r["session_id"][:8], r["cwd"], shown_title(r, links), note(r)))
     for r in typed:
-        out("  typed %s  %s  %s%s" % (r["session_id"][:8], r["cwd"], (r.get("title") or "")[:50], note(r)))
+        out("  typed %s  %s  %s%s" % (r["session_id"][:8], r["cwd"], shown_title(r, links), note(r)))
     if dry_run:
         out("dry-run: would open %d tabs." % len(tabs))
         return 0

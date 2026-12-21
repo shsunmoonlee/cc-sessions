@@ -34,7 +34,10 @@ SESSIONS_INDEX = "CREATE INDEX IF NOT EXISTS sessions_pid ON sessions(pid, pid_s
 # missing table as no links.
 LINKS_TABLE = """CREATE TABLE IF NOT EXISTS links(child_sid TEXT PRIMARY KEY, parent_sid TEXT NOT NULL,
   relation TEXT NOT NULL, reason TEXT, created_at REAL, parent_title TEXT, title_want TEXT,
-  closed_at REAL, closed_how TEXT, name TEXT, heal_streak INTEGER DEFAULT 0)"""
+  closed_at REAL, closed_how TEXT, name TEXT, heal_streak INTEGER DEFAULT 0, heal_input TEXT,
+  heal_total INTEGER DEFAULT 0)"""
+# columns added after the table first shipped: ensure_family adds each one a ledger lacks
+LINKS_ADDED = (("heal_input", "TEXT"), ("heal_total", "INTEGER DEFAULT 0"))
 LINKS_INDEX = "CREATE INDEX IF NOT EXISTS links_parent ON links(parent_sid)"
 CHAIN_MAX = 4
 
@@ -799,9 +802,18 @@ def set_guid(conn, sid, guid):
 # ------------------------------------------------------------------ parent and child links
 
 def ensure_family(conn):
-    """Create the links table when missing (a ledger made before it existed)."""
+    """Create the links table when missing (a ledger made before it existed), and add the
+    columns a table made by older code lacks. Idempotent; a concurrent add is harmless."""
     conn.execute(LINKS_TABLE)
     conn.execute(LINKS_INDEX)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(links)")}
+    for col, kind in LINKS_ADDED:
+        if col not in have:
+            try:
+                conn.execute("ALTER TABLE links ADD COLUMN %s %s" % (col, kind))
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc):
+                    raise
 
 
 def _no_table(exc):
@@ -817,9 +829,16 @@ def add_link(conn, child_sid, parent_sid, relation, reason=None, parent_title=No
                      "VALUES (?,?,?,?,?,?,?)", (child_sid, parent_sid, relation, reason, now, parent_title, name))
 
 
-def set_heal_streak(conn, child_sid, n):
+def set_heal_streak(conn, child_sid, n, heal_input=None, total=None):
+    """`heal_input`: the session_title the last heal answered (None after a reset); `total`:
+    heal_total, left as it is when None."""
     with tx(conn):
-        conn.execute("UPDATE links SET heal_streak=? WHERE child_sid=?", (n, child_sid))
+        if total is None:
+            conn.execute("UPDATE links SET heal_streak=?, heal_input=? WHERE child_sid=?",
+                         (n, heal_input, child_sid))
+        else:
+            conn.execute("UPDATE links SET heal_streak=?, heal_input=?, heal_total=? WHERE child_sid=?",
+                         (n, heal_input, total, child_sid))
 
 
 def remove_link(conn, child_sid):
