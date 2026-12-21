@@ -328,17 +328,21 @@ class Commands(TempEnv):
         rc, out, _ = self.call(family.cmd_children, env={"CLAUDE_CODE_SESSION_ID": P})
         self.assertEqual(rc, 0)
         lines = out.splitlines()
-        self.assertEqual(lines[0], 'children of aaaa1111 "Parent task": 1 not ended')
-        self.assertEqual(lines[1], "bbbb2222 independent idle 12m         Bench run ^aaaa1111")
+        self.assertEqual(lines[0], 'children of aaaa1111 "Parent task": 1 not ended, 1 ended without a report')
+        self.assertEqual(lines[1], "cccc3333 dependent   ended 60m        Slice 1 +aaaa1111")
+        self.assertEqual(lines[2], "         ended, no report (cc-sessions replies cccc3333 --open)")
+        self.assertEqual(lines[3], "bbbb2222 independent idle 12m         Bench run ^aaaa1111")
         rc, out, _ = self.call(family.cmd_children, "aaaa1111", "--all")
-        self.assertEqual(len(out.splitlines()), 3)
+        self.assertEqual(out.splitlines()[0], 'children of aaaa1111 "Parent task": 2')
+        self.assertEqual(len(out.splitlines()), 4)
         self.assertIn("cccc3333 dependent   ended", out)
         self.assertIn("Slice 1 +aaaa1111", out)
         rc, out, _ = self.call(family.cmd_children, "parent task", "--json")
         d = json.loads(out)
-        self.assertEqual([r["session_id"] for r in d], [C])
-        self.assertEqual(d[0]["tagged_title"], "Bench run ^aaaa1111")
-        self.assertEqual(d[0]["reason"], "bench")
+        self.assertEqual([r["session_id"] for r in d], [C2, C])
+        self.assertEqual(d[0]["note"], "ended, no report (cc-sessions replies cccc3333 --open)")
+        self.assertEqual(d[1]["tagged_title"], "Bench run ^aaaa1111")
+        self.assertEqual(d[1]["reason"], "bench")
 
     def test_children_by_tagged_or_base_title_and_errors(self):
         self.assertEqual(self.call(family.cmd_children, "Bench run")[0], 0)
@@ -666,3 +670,654 @@ class HealStreak(TempEnv):
                 return Racing.execute(self, sql, *args)
         with self.assertRaises(ledger.sqlite3.OperationalError):
             ledger.ensure_family(Broken())
+
+
+# ------------------------------------------------------------------ phase 2
+
+from ccsessions import peer  # noqa: E402
+
+P2 = "aaaa9999-1111-4222-8333-444444444444"
+X = "eeee5555-1111-4222-8333-444444444444"
+K = "ffff6666-1111-4222-8333-444444444444"
+PROC_P = {"pid": 4100, "pid_start": 1700000000, "tty": "ttys041", "interactive": True}
+PROC_C = {"pid": 4200, "pid_start": 1700000001, "tty": "ttys042", "interactive": True}
+
+
+def start(conn, sid, source, proc, now=None, **kw):
+    payload = {"session_id": sid, "source": source}
+    payload.update(kw)
+    return ledger.apply_event(conn, "SessionStart", payload, dict(proc), now)
+
+
+class ReportKinds(TempEnv):
+    def test_kinds_and_markdown_prefixes(self):
+        cases = {"DONE: shipped": "DONE", "  done: shipped": "DONE", "**DONE**: shipped": "DONE",
+                 "**Blocked:** need a key": "BLOCKED", "## UPDATE : contract": "UPDATE",
+                 "- DONE: x": "DONE", "`BLOCKED`: y": "BLOCKED", "Finished. DONE: x": "NOTE",
+                 "DONE without a colon": "NOTE", "DONEZO: x": "NOTE", "": "NOTE", "hello": "NOTE"}
+        for text, kind in cases.items():
+            self.assertEqual(family.report_kind(text), kind, text)
+
+    def test_report_text_drops_the_prefix_and_cuts_at_60(self):
+        now = 1000.0
+        rep = {"kind": "DONE", "ts": now - 120, "text": "**DONE**: " + "word " * 30}
+        t = family.report_text(rep, now)
+        self.assertTrue(t.startswith("DONE 2m ago: word word"), t)
+        self.assertTrue(t.endswith("..."), t)
+        self.assertLessEqual(len(t.split(": ", 1)[1]), family.REPORT_SHOWN)
+        self.assertEqual(family.report_text({"kind": "NOTE", "ts": now, "text": "plain\nnote"}, now),
+                         "NOTE 0s ago: plain note")
+
+
+class Reports(TempEnv):
+    def setUp(self):
+        super().setUp()
+        self.insert(session_id=P, title="Parent task", state="idle")
+        self.insert(session_id=C, title="Bench run ^aaaa1111", state="busy")
+        self.insert(session_id=C2, title="Other", state="idle")
+        ledger.add_link(self.conn, C, P, "independent")
+        self.found = P
+        self.code, self.name = peer.FOUND, "Parent task"
+
+    def rows(self):
+        return [tuple(r) for r in self.conn.execute("SELECT child_sid, parent_sid, kind, text FROM reports ORDER BY id")]
+
+    def peer_cmd(self, *argv, writer=None):
+        p = argparse.ArgumentParser()
+        peer.add_arguments(p)
+        a = p.parse_args(list(argv))
+        out, err = [], []
+        found = (self.code, self.name, "live" if self.name else "gone", self.found, "T")
+        with mock.patch.object(peer, "find", lambda *x, **kw: found):
+            rc = peer.cmd(self.cfg, self.conn, a, out=out.append, err=err.append, writer=writer)
+        return rc, out, err
+
+    def test_a_child_to_its_parent_is_recorded_once(self):
+        rc, out, err = self.peer_cmd("Parent task", "--from", C.upper(), "--note", "**DONE**: bench ran")
+        self.assertEqual((rc, out, err), (peer.FOUND, ["Parent task"], []))
+        self.assertEqual(self.rows(), [(C, P, "DONE", "**DONE**: bench ran")])
+        self.peer_cmd("parent task [ab12cd]", "--from", C, "--note", "**DONE**: bench ran")
+        self.assertEqual(len(self.rows()), 1)
+        self.peer_cmd("Parent task", "--from", C, "--note", "UPDATE: half way")
+        self.peer_cmd("Parent task", "--from", C, "--note", "just saying")
+        self.assertEqual([r[2] for r in self.rows()], ["DONE", "UPDATE", "NOTE"])
+
+    def test_only_a_send_that_goes_through_is_recorded(self):
+        self.peer_cmd("aaaa1111", "--from", C, "--note", "DONE: x")
+        self.assertEqual(self.rows(), [], "deny-and-resend: the live name differs from the target")
+        for code in (peer.UNREACHABLE, peer.GONE_FOR_GOOD, peer.UNKNOWN):
+            self.code, self.name = code, None
+            self.peer_cmd("Parent task", "--from", C, "--note", "DONE: x")
+        self.assertEqual(self.rows(), [])
+        self.code, self.name = peer.FOUND, "Parent task"
+        self.peer_cmd("Parent task", "--from", C, "--note", "DONE: x")
+        self.assertEqual(len(self.rows()), 1)
+        self.assertTrue(peer.goes_through(peer.FOUND, "Parent Task", "parent task [ab12cd]"))
+        self.assertFalse(peer.goes_through(peer.FOUND, "Parent task", "aaaa1111"))
+
+    def test_dedupe_window_and_text_cap(self):
+        self.assertEqual(family.record_report(self.conn, C, P, "DONE: x", now=1000.0), "DONE")
+        self.assertIsNone(family.record_report(self.conn, C, P, "DONE: x", now=1299.0))
+        self.assertEqual(family.record_report(self.conn, C, P, "DONE: x", now=1301.0), "DONE")
+        family.record_report(self.conn, C, P, "y" * 1000, now=2000.0)
+        self.assertEqual(len(self.rows()[-1][3]), family.REPORT_TEXT_MAX)
+        self.assertIsNone(family.record_report(self.conn, C, P, "   "))
+
+    def test_nothing_for_a_target_that_is_not_the_parent(self):
+        self.found, self.name = C2, "Other"
+        self.peer_cmd("Other", "--from", C, "--note", "DONE: x")
+        self.found, self.name = P, "Parent task"
+        self.peer_cmd("Parent task", "--from", C2, "--note", "DONE: x")
+        self.peer_cmd("Parent task", "--note", "DONE: x")
+        self.found, self.code, self.name = None, peer.UNKNOWN, None
+        self.peer_cmd("nobody", "--from", C, "--note", "DONE: x")
+        self.assertEqual(self.rows(), [])
+
+    def test_output_is_byte_identical_with_and_without_from(self):
+        for target in ("Parent task", "aaaa1111"):
+            for json_flag in ((), ("--json",)):
+                plain = self.peer_cmd(target, *json_flag)
+                noted = self.peer_cmd(target, *json_flag, "--from", C, "--note", "DONE: x")
+                self.assertEqual(plain, noted)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_a_recording_error_is_swallowed_and_logged(self):
+        def broken():
+            raise ledger.sqlite3.OperationalError("database is locked")
+        plain = self.peer_cmd("Parent task")
+        self.assertEqual(self.peer_cmd("Parent task", "--from", C, "--note", "DONE: x", writer=broken), plain)
+        with open(self.cfg.path("log")) as fh:
+            self.assertIn("peer: report from bbbb2222 not recorded: OperationalError: database is locked", fh.read())
+        with mock.patch.object(family, "record_report", side_effect=ValueError("boom")):
+            self.assertEqual(self.peer_cmd("Parent task", "--from", C, "--note", "DONE: x"), plain)
+        self.assertEqual(self.rows(), [])
+
+    def test_a_ledger_without_the_reports_table(self):
+        self.conn.execute("DROP TABLE reports")
+        self.assertEqual(ledger.report_summary(self.conn, C), (None, False))
+        self.assertEqual(family.children_data(self.conn, P)[0]["last_report"], None)
+        self.assertEqual(family.record_report(self.conn, C, P, "BLOCKED: key"), "BLOCKED")
+        self.assertEqual(ledger.report_summary(self.conn, C)[0]["kind"], "BLOCKED")
+
+
+class ReportDisplay(TempEnv):
+    def setUp(self):
+        super().setUp()
+        now = time.time()
+        self.insert(session_id=P, title="Parent task", state="idle")
+        ledger.add_link(self.conn, C, P, "independent", now=now - 300)
+        ledger.add_link(self.conn, C2, P, "dependent", now=now - 200)
+        ledger.add_link(self.conn, X, P, "independent", now=now - 100)
+        self.insert(session_id=C, title="Bench run", state="idle", state_since=now - 60)
+        self.insert(session_id=C2, title="Slice one", state="ended", ended_at=now, state_since=now - 30)
+        self.insert(session_id=X, title="Finished one", state="ended", ended_at=now, state_since=now - 30)
+        ledger.add_report(self.conn, C, P, "UPDATE", "UPDATE: half the bench is done", now - 3600)
+        ledger.add_report(self.conn, C, P, "DONE", "DONE: the bench ran; numbers in the PR", now - 60)
+        ledger.add_report(self.conn, X, P, "DONE", "DONE: all good", now - 50)
+
+    def lines(self, *argv):
+        p = argparse.ArgumentParser()
+        family.add_children_arguments(p)
+        out = []
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": P}):
+            self.assertEqual(family.cmd_children(self.cfg, self.conn, p.parse_args(list(argv)), out=out.append), 0)
+        return out
+
+    def test_children_shows_the_last_report_and_ended_without_one(self):
+        out = self.lines()
+        self.assertEqual(out[0], 'children of aaaa1111 "Parent task": 1 not ended, 1 ended without a report')
+        self.assertTrue(out[1].startswith("cccc3333 dependent   ended"), out)
+        self.assertEqual(out[2], "         ended, no report (cc-sessions replies cccc3333 --open)")
+        self.assertEqual(out[3], "bbbb2222 independent idle 60s         Bench run ^aaaa1111")
+        self.assertEqual(out[4], "         DONE 60s ago: the bench ran; numbers in the PR")
+        self.assertEqual(len(out), 5)
+        self.assertNotIn("eeee5555", "\n".join(out))
+        self.assertIn("eeee5555", "\n".join(self.lines("--all")))
+
+    def test_parent_block_shows_each_childs_last_report_and_only_open_children(self):
+        block = family.parent_block(self.conn, P)
+        self.assertIn('- bbbb2222 "Bench run ^aaaa1111" independent, idle 60s; last report DONE 60s ago: '
+                      "the bench ran; numbers in the PR", block)
+        self.assertNotIn("cccc3333", block)
+        self.assertNotIn("eeee5555", block)
+
+    def test_json(self):
+        rows = family.children_data(self.conn, P)
+        kid = [r for r in rows if r["session_id"] == C][0]
+        self.assertEqual(kid["last_report"]["kind"], "DONE")
+        self.assertIsNone(kid["note"])
+
+
+class Rename(TempEnv):
+    def setUp(self):
+        super().setUp()
+        self.insert(session_id=P, title="Parent task", state="idle")
+        self.insert(session_id=C, title="Old name ^aaaa1111", state="idle")
+        self.insert(session_id=C2, title="Other parent's", state="idle")
+        ledger.add_link(self.conn, C, P, "independent")
+        ledger.add_link(self.conn, C2, G, "dependent")
+
+    def rename(self, child, title, caller=""):
+        out, err = [], []
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller}):
+            rc = family.action_main(self.cfg, "rename", [child, title], out=out.append, err=err.append)
+        return rc, out, err
+
+    def test_only_the_parent_or_the_owner(self):
+        rc, out, err = self.rename("cccc3333", "Mine now", caller=P)
+        self.assertEqual(rc, 1)
+        self.assertIn("cccc3333 is not a child of this session (aaaa1111): only its parent dddd4444", err[0])
+        rc, _, err = self.rename("bbbb2222", "X", caller=C2)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(ledger.get_link(self.conn, C)["title_want"])
+        self.assertEqual(self.rename("99999999", "X", caller=P)[0], 2)
+        self.assertEqual(self.rename("not-an-id", "X", caller=P)[0], 2)
+        rc, out, _ = self.rename("bbbb2222", "New name", caller=P)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, ['renamed bbbb2222 to "New name ^aaaa1111"',
+                               "applied at the child's next turn; SendMessage it to apply now"])
+        self.assertEqual(self.rename(C, "Owner's pick")[0], 0)
+        self.assertEqual(ledger.get_link(self.conn, C)["title_want"], "Owner's pick")
+        self.assertEqual(self.rename(C, "^aaaa1111", caller=P)[0], 2)
+
+    def test_every_surface_shows_it_at_once(self):
+        self.rename("bbbb2222", "New name ^aaaa1111", caller=P)
+        link = ledger.get_link(self.conn, C)
+        self.assertEqual(link["title_want"], "New name")
+        self.assertEqual(family.children_data(self.conn, P)[0]["tagged_title"], "New name ^aaaa1111")
+        self.assertIn('"New name ^aaaa1111"', family.parent_block(self.conn, P))
+        self.assertEqual(family.fit("Old name ^aaaa1111", link, 14), "New ^aaaa1111")
+        from helpers import load_daemon
+        D = load_daemon()
+        self.assertEqual(D.zz_title("Old name", link), "[zz] New name ^aaaa1111")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.cmd_status(self.cfg, argparse.Namespace(json=False))
+        self.assertIn("New name ^aaaa1111", out.getvalue())
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+
+    def test_a_hibernated_child_gets_a_title_request(self):
+        self.conn.execute("UPDATE sessions SET state='hibernated' WHERE session_id=?", (C,))
+        rc, out, _ = self.rename("bbbb2222", "New name", caller=P)
+        self.assertEqual(rc, 0)
+        self.assertIn("its [zz] tab is re-titled by the daemon", out[1])
+        self.assertEqual([tuple(r) for r in self.conn.execute("SELECT kind, session_id FROM requests")],
+                         [("title", C)])
+
+    def test_the_heal_emits_it_then_clears_it_and_a_later_hand_rename_heals(self):
+        self.rename("bbbb2222", "New name", caller=P)
+        heal = lambda t: family.prompt_title(self.conn, C, {"session_title": t})  # noqa: E731
+        self.assertEqual(heal("Old name ^aaaa1111"), "New name ^aaaa1111")
+        self.assertEqual(ledger.get_link(self.conn, C)["title_want"], "New name")
+        self.assertIsNone(heal("New name ^aaaa1111"))
+        self.assertIsNone(ledger.get_link(self.conn, C)["title_want"])
+        self.assertEqual(heal("Mine"), "Mine ^aaaa1111")
+        self.assertIsNone(heal("Mine ^aaaa1111"))
+
+    def test_converged_base_without_the_tag_clears_and_heals_the_tag(self):
+        self.rename("bbbb2222", "New name", caller=P)
+        self.assertEqual(family.prompt_title(self.conn, C, {"session_title": "New name"}), "New name ^aaaa1111")
+        self.assertIsNone(ledger.get_link(self.conn, C)["title_want"])
+
+    def test_a_want_that_never_lands_expires_and_the_tag_heal_returns(self):
+        self.rename("bbbb2222", "  New \t  name   here ", caller=P)
+        self.assertEqual(ledger.get_link(self.conn, C)["title_want"], "New name here")
+        heal = lambda t: family.prompt_title(self.conn, C, {"session_title": t})  # noqa: E731
+        titles = ["Rewritten %d ^aaaa1111" % i for i in range(5)]
+        self.assertEqual([heal(t) for t in titles[:3]], ["New name here ^aaaa1111"] * 3)
+        self.assertEqual(ledger.get_link(self.conn, C)["want_emits"], family.WANT_EMITS_MAX)
+        self.assertIsNone(heal(titles[3]))
+        link = ledger.get_link(self.conn, C)
+        self.assertEqual((link["title_want"], link["want_emits"]), (None, 0))
+        self.assertEqual(family.tagged("Old name ^aaaa1111", link), "Old name ^aaaa1111")
+        self.assertEqual(heal("By hand"), "By hand ^aaaa1111")
+
+    def test_the_caps_hold(self):
+        self.rename("bbbb2222", "New name", caller=P)
+        heal = lambda: family.prompt_title(self.conn, C, {"session_title": "Old name ^aaaa1111"})  # noqa: E731
+        self.assertEqual([heal() for _ in range(5)], ["New name ^aaaa1111"] * family.HEAL_MAX + [None, None])
+        self.assertIsNone(family.prompt_title(self.conn, C, {}))
+
+
+class Close(TempEnv):
+    def setUp(self):
+        super().setUp()
+        self.insert(session_id=P, title="Parent task", state="idle")
+        self.insert(session_id=C, title="Bench run", state="idle")
+        self.insert(session_id=C2, title="Other parent's", state="idle")
+        ledger.add_link(self.conn, C, P, "independent")
+        ledger.add_link(self.conn, C2, G, "dependent")
+        ledger.set_meta(self.conn, "heartbeat", time.time())
+        self.answer = ("term", "hibernated")
+        self.tab = (True, None)
+        self.closed_tabs = []
+        self.t = [1000.0]
+
+    def daemon(self, s):
+        """The fake daemon answers the newest open hibernate request on the first poll."""
+        self.t[0] += s
+        if self.answer is None:
+            return
+        res, state = self.answer
+        for rid, sid in self.conn.execute("SELECT id, session_id FROM requests WHERE done_at IS NULL").fetchall():
+            self.conn.execute("UPDATE requests SET done_at=?, result=? WHERE id=?", (time.time(), res, rid))
+            self.conn.execute("UPDATE sessions SET state=? WHERE session_id=?", (state, sid))
+
+    def tab_closer(self, cfg, sid):
+        self.closed_tabs.append(sid)
+        return self.tab
+
+    def close(self, child, caller=P, keep_tab=False):
+        out, err = [], []
+        a = argparse.Namespace(child=child, keep_tab=keep_tab)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller}):
+            rc = family.cmd_close(self.cfg, self.conn, a, out=out.append, err=err.append,
+                                  clock=lambda: self.t[0], sleep=self.daemon, tab_closer=self.tab_closer)
+        return rc, out, err
+
+    def link(self):
+        return ledger.get_link(self.conn, C)
+
+    def test_only_the_parent(self):
+        rc, _, err = self.close("bbbb2222", caller=C2)
+        self.assertEqual(rc, 1)
+        self.assertIn("not a child of this session", err[0])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+
+    def test_a_daemon_refusal_surfaces_its_reason(self):
+        self.answer = ("kept: state=busy", "idle")
+        rc, out, err = self.close("bbbb2222")
+        self.assertEqual(rc, 1)
+        self.assertEqual(err, ["cc-sessions children close: not closed: the daemon kept bbbb2222: state=busy"])
+        self.assertEqual(self.closed_tabs, [])
+        self.assertIsNone(self.link()["closed_at"])
+
+    def test_an_older_daemons_reason_comes_from_its_log(self):
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + 1))
+        with open(self.cfg.path("log"), "w") as fh:
+            fh.write("garbage line\n%s,001 INFO free 40%%: no eviction candidate (aaaa1111 idle 3m; "
+                     "bbbb2222 visible tab; cccc3333 state=busy)\n" % stamp)
+        self.answer = ("kept (see log)", "idle")
+        self.t[0] = time.time()
+        rc, _, err = self.close("bbbb2222")
+        self.assertEqual(rc, 1)
+        self.assertIn("the daemon kept bbbb2222: kept (see log) (visible tab)", err[0])
+        with open(self.cfg.path("log"), "a") as fh:
+            fh.write("%s,002 INFO keep bbbb2222: re-check: tab became visible (eviction rolled back)\n" % stamp)
+        self.answer = ("aborted-recheck", "idle")
+        self.assertIn("aborted-recheck (re-check: tab became visible (eviction rolled back))", self.close("bbbb2222")[2][0])
+
+    def test_no_answer_cancels_the_request(self):
+        self.answer = None
+        rc, _, err = self.close("bbbb2222")
+        self.assertEqual(rc, 1)
+        self.assertIn("did not answer within 20s; request #1 cancelled; if the daemon had already started, "
+                      "the child may still hibernate; run close again", err[0])
+        self.assertEqual(self.conn.execute("SELECT result FROM requests").fetchone()[0], "cancelled: no answer")
+
+    def test_a_stale_daemon_is_refused_at_once(self):
+        ledger.set_meta(self.conn, "heartbeat", time.time() - 3600)
+        rc, _, err = self.close("bbbb2222")
+        self.assertEqual(rc, 1)
+        self.assertIn("daemon is not running", err[0])
+
+    def test_success_stamps_tab_closed_stays_listed_and_a_wake_clears_it(self):
+        rc, out, _ = self.close("bbbb2222")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.closed_tabs, [C])
+        self.assertTrue(out[0].startswith('closed bbbb2222 "Bench run ^aaaa1111": hibernated, tab closed.'))
+        self.assertEqual(self.link()["closed_how"], "tab closed")
+        rows = family.children_data(self.conn, P)
+        self.assertEqual([r["session_id"] for r in rows], [C])
+        self.assertTrue(rows[0]["live"].startswith("tab closed "), rows[0]["live"])
+        self.assertIn("independent, tab closed ", family.parent_block(self.conn, P))
+        start(self.conn, C, "resume", PROC_C)
+        self.assertEqual((self.link()["closed_at"], self.link()["closed_how"]), (None, None))
+        ledger.set_closed(self.conn, C, "tab closed")
+        ledger.apply_event(self.conn, "UserPromptSubmit", {"session_id": C}, None)
+        self.assertIsNone(self.link()["closed_at"])
+        ledger.set_closed(self.conn, C, "tab closed")
+        ledger.apply_event(self.conn, "Stop", {"session_id": C}, None)
+        self.assertIsNotNone(self.link()["closed_at"])
+
+    def test_no_open_tab_counts_as_closed(self):
+        self.conn.execute("UPDATE sessions SET state='hibernated' WHERE session_id=?", (C,))
+        self.tab = (True, "no open tab")
+        rc, out, _ = self.close("bbbb2222")
+        self.assertEqual(rc, 0)
+        self.assertIn("hibernated, it had no open tab.", out[0])
+        self.assertEqual(self.link()["closed_how"], "tab closed")
+
+    def test_a_cancel_that_loses_the_race_uses_the_daemons_result(self):
+        self.answer = None
+        with mock.patch.object(ledger, "cancel_request", return_value="term"):
+            self.conn.execute("UPDATE sessions SET state='hibernated' WHERE session_id=?", (C,))
+            rc, out, err = self.close("bbbb2222")
+        self.assertEqual((rc, err), (0, []))
+        self.assertEqual(self.closed_tabs, [C])
+        self.conn.execute("UPDATE sessions SET state='idle' WHERE session_id=?", (C,))
+        with mock.patch.object(ledger, "cancel_request", return_value="kept: visible tab"):
+            rc, _, err = self.close("bbbb2222")
+        self.assertEqual(rc, 1)
+        self.assertIn("the daemon kept bbbb2222: visible tab", err[0])
+
+    def test_cancel_request_both_orders(self):
+        rid = ledger.add_request(self.conn, "hibernate", C)
+        self.assertIsNone(ledger.cancel_request(self.conn, rid))
+        self.assertEqual(self.conn.execute("SELECT result FROM requests WHERE id=?", (rid,)).fetchone()[0],
+                         "cancelled: no answer")
+        rid = ledger.add_request(self.conn, "hibernate", C)
+        self.conn.execute("UPDATE requests SET done_at=1, result='term' WHERE id=?", (rid,))
+        self.assertEqual(ledger.cancel_request(self.conn, rid), "term")
+        self.assertEqual(self.conn.execute("SELECT result FROM requests WHERE id=?", (rid,)).fetchone()[0], "term")
+
+    def test_a_tab_refusal_is_reported_and_nothing_is_stamped(self):
+        self.tab = (False, "kept Bench run ^aaaa1111: current tab")
+        rc, _, err = self.close("bbbb2222")
+        self.assertEqual(rc, 1)
+        self.assertIn("is hibernated, but its tab stays open: kept Bench run ^aaaa1111: current tab", err[0])
+        self.assertIsNone(self.link()["closed_at"])
+
+    def test_keep_tab_and_an_already_hibernated_child(self):
+        self.conn.execute("UPDATE sessions SET state='hibernated' WHERE session_id=?", (C,))
+        rc, out, _ = self.close("bbbb2222", keep_tab=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+        self.assertEqual(self.closed_tabs, [])
+        self.assertEqual(self.link()["closed_how"], "hibernated, tab kept")
+        rc, _, _ = self.close("bbbb2222")
+        self.assertEqual((rc, self.closed_tabs), (0, [C]))
+
+    def test_an_ended_or_unstarted_child_is_refused(self):
+        self.conn.execute("UPDATE sessions SET state='ended', ended_at=1 WHERE session_id=?", (C,))
+        self.assertIn("has ended", self.close("bbbb2222")[2][0])
+        self.conn.execute("DELETE FROM sessions WHERE session_id=?", (C,))
+        self.assertIn("has not started", self.close("bbbb2222")[2][0])
+
+    def test_close_tab_reads_cc_tabs_output(self):
+        def run(out, err=""):
+            r = mock.Mock(stdout=out, stderr=err)
+            with mock.patch.object(family.subprocess, "run", return_value=r) as m:
+                got = family.close_tab(self.cfg, C)
+            self.assertEqual(m.call_args[0][0][1:], ["close-idle", "--days", "0", "--only", C])
+            return got
+        self.assertEqual(run("closed 1 tabs\n"), (True, None))
+        self.assertEqual(run("  no open tab for %s\nclosed 0 tabs\n" % C), (True, "no open tab"))
+        self.assertFalse(run("  no open tab for %s\nclosed 0 tabs\n" % C2)[0])
+        self.assertEqual(run("  kept Bench run: pinned\nclosed 0 tabs\n"), (False, "kept Bench run: pinned"))
+        self.assertIn("cc-tabs closed no tab", run("closed 0 tabs\n")[1])
+        self.assertTrue(os.path.isfile(family.cc_tabs_path()))
+
+
+class ClearCarry(TempEnv):
+    def setUp(self):
+        super().setUp()
+        start(self.conn, P, "startup", PROC_P, now=100.0)
+        start(self.conn, C, "startup", PROC_C, now=101.0)
+        ledger.add_link(self.conn, C, P, "independent", "bench", "Parent task")
+        ledger.add_report(self.conn, C, P, "UPDATE", "UPDATE: x", now=102.0)
+
+    def test_a_child_clear_moves_its_link_and_reports(self):
+        start(self.conn, X, "clear", PROC_C, now=200.0)
+        self.assertIsNone(ledger.get_link(self.conn, C))
+        self.assertEqual(ledger.get_link(self.conn, X)["parent_sid"], P)
+        self.assertEqual(ledger.report_summary(self.conn, X)[0]["text"], "UPDATE: x")
+        self.assertEqual([k["child_sid"] for k in ledger.children(self.conn, P)], [X])
+
+    def test_a_parent_clear_keeps_the_childs_tag(self):
+        ledger.add_link(self.conn, K, C, "dependent")
+        start(self.conn, P2, "clear", PROC_P, now=200.0)
+        link = ledger.get_link(self.conn, C)
+        self.assertEqual((link["parent_sid"], link["parent_tag"]), (P2, "aaaa1111"))
+        self.assertEqual(family.tag(link), "^aaaa1111")
+        self.assertEqual(family.tagged("Bench ^aaaa1111", link), "Bench ^aaaa1111")
+        self.assertEqual(family.base("Bench ^aaaa1111", link), "Bench")
+        self.assertIsNone(family.title_repair(link, "Bench ^aaaa1111"))
+        self.assertEqual(family.title_repair(link, "Bench"), "Bench ^aaaa1111")
+        self.assertEqual(ledger.report_summary(self.conn, C)[0]["parent_sid"], P2)
+        block = family.child_block(self.conn, C, link)
+        self.assertIn("Name tag: ^aaaa1111", block)
+        self.assertIn('Report with SendMessage to: "aaaa9999"', block)
+        self.assertIn("Parent session: aaaa9999", family.contract_lines(link, None))
+        self.assertEqual([k["child_sid"] for k in ledger.children(self.conn, P2)], [C])
+        self.assertIsNone(ledger.get_link(self.conn, K)["parent_tag"])
+        start(self.conn, "aaaa7777-1111-4222-8333-444444444444", "clear", PROC_P, now=300.0)
+        self.assertEqual(ledger.get_link(self.conn, C)["parent_tag"], "aaaa1111")
+
+    def test_only_clear_carries(self):
+        start(self.conn, P2, "resume", PROC_P, now=200.0)
+        self.assertEqual(ledger.get(self.conn, P)["state"], "superseded")
+        self.assertEqual(ledger.get_link(self.conn, C)["parent_sid"], P)
+
+    def test_a_1b_ledger_without_parent_tag(self):
+        self.conn.execute("DROP TABLE links")
+        self.conn.execute("DROP TABLE reports")
+        self.conn.execute("""CREATE TABLE links(child_sid TEXT PRIMARY KEY, parent_sid TEXT NOT NULL,
+          relation TEXT NOT NULL, reason TEXT, created_at REAL, parent_title TEXT, title_want TEXT,
+          closed_at REAL, closed_how TEXT, name TEXT, heal_streak INTEGER DEFAULT 0, heal_input TEXT,
+          heal_total INTEGER DEFAULT 0)""")
+        self.conn.execute("INSERT INTO links(child_sid, parent_sid, relation) VALUES (?,?,?)", (C, P, "independent"))
+        link = ledger.get_link(self.conn, C)
+        self.assertNotIn("parent_tag", link)
+        self.assertEqual(family.tagged("Bench", link), "Bench ^aaaa1111")
+        self.assertEqual(family.children_data(self.conn, P)[0]["tagged_title"], "^aaaa1111")
+        start(self.conn, P2, "clear", PROC_P, now=200.0)
+        self.assertEqual(ledger.get_link(self.conn, C)["parent_tag"], "aaaa1111")
+
+    def test_no_links_table_is_left_alone(self):
+        self.conn.execute("DROP TABLE links")
+        start(self.conn, P2, "clear", PROC_P, now=200.0)
+        self.assertEqual(ledger.get(self.conn, P2)["state"], "idle")
+        self.assertNotIn("links", [r[0] for r in self.conn.execute("SELECT name FROM sqlite_master")])
+
+    def test_a_carry_failure_never_costs_the_event(self):
+        with mock.patch.object(ledger, "move_family", side_effect=ledger.sqlite3.OperationalError("disk I/O")):
+            start(self.conn, P2, "clear", PROC_P, now=200.0)
+        self.assertEqual(ledger.get(self.conn, P2)["state"], "idle")
+        self.assertEqual(ledger.get_link(self.conn, C)["parent_sid"], P)
+        ev = self.conn.execute("SELECT session_id, detail FROM events WHERE event='carry_failed'").fetchall()
+        self.assertEqual([(r[0], json.loads(r[1])) for r in ev], [(P2, {"from": P, "error": "disk I/O"})])
+
+    def test_a_clear_onto_an_id_that_already_has_a_link(self):
+        """The pre-assigned spawn case: the new id is already some parent's child. Its own link
+        stays, the old id keeps its link, and the old id's children still move."""
+        ledger.add_link(self.conn, X, G, "dependent")
+        ledger.add_link(self.conn, K, C, "independent")
+        start(self.conn, X, "clear", PROC_C, now=200.0)
+        self.assertEqual(ledger.get_link(self.conn, X)["parent_sid"], G)
+        self.assertEqual(ledger.get_link(self.conn, C)["parent_sid"], P)
+        kid = ledger.get_link(self.conn, K)
+        self.assertEqual((kid["parent_sid"], family.tag(kid)), (X, "^bbbb2222"))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM events WHERE event='carry_failed'").fetchone()[0], 0)
+
+    def test_successor_stops_at_the_cap_on_the_last_id_reached(self):
+        ids = ["%08x-1111-4222-8333-444444444444" % (0xabc00000 + i) for i in range(4)]
+        for i, sid in enumerate(ids):
+            self.insert(session_id=sid, state="superseded" if i < 3 else "idle", ended_at=1.0 if i < 3 else None)
+        for i in range(3):
+            ledger.add_event(self.conn, ids[i], "superseded", {"by": ids[i + 1]}, 10.0 + i)
+            ledger.add_event(self.conn, ids[i + 1], "SessionStart", {"source": "clear"}, 10.0 + i)
+        self.assertEqual(ledger.successor(self.conn, ids[0]), ids[3])
+        self.assertEqual(ledger.successor(self.conn, ids[0], cap=2), ids[2])
+
+
+class AdoptFork(TempEnv):
+    def setUp(self):
+        super().setUp()
+        self.insert(session_id=C, title="Original", state="idle")
+        ledger.add_link(self.conn, C, P, "dependent", "slice", "Parent task")
+        ledger.add_link(self.conn, K, C, "independent")
+        ledger.add_report(self.conn, K, C, "DONE", "DONE: k")
+
+    def adopt(self, copy=X, orig=C):
+        return family.adopt_fork(self.conn, copy, orig)
+
+    def test_ended_original_hands_over_link_and_children(self):
+        self.conn.execute("UPDATE sessions SET state='ended', ended_at=1 WHERE session_id=?", (C,))
+        self.assertEqual(self.adopt(), "adopt-fork: eeee5555 took over from ended bbbb2222: its parent link "
+                                       "(+aaaa1111) and 1 child (tags kept)")
+        self.assertIsNone(ledger.get_link(self.conn, C))
+        self.assertEqual(ledger.get_link(self.conn, X)["relation"], "dependent")
+        kid = ledger.get_link(self.conn, K)
+        self.assertEqual((kid["parent_sid"], family.tag(kid)), (X, "^bbbb2222"))
+        self.assertEqual(ledger.report_summary(self.conn, K)[0]["parent_sid"], X)
+        self.assertEqual(self.adopt(), "adopt-fork: eeee5555: nothing to adopt from ended bbbb2222")
+
+    def test_live_original_shares_only_its_parent_link(self):
+        self.assertEqual(self.adopt(), "adopt-fork: eeee5555 got a copy of live bbbb2222's parent link "
+                                       "(+aaaa1111); its children stay with bbbb2222")
+        self.assertEqual(ledger.get_link(self.conn, C)["parent_sid"], P)
+        copy = ledger.get_link(self.conn, X)
+        self.assertEqual((copy["parent_sid"], copy["reason"], family.tag(copy)), (P, "slice", "+aaaa1111"))
+        self.assertEqual(ledger.get_link(self.conn, K)["parent_sid"], C)
+        self.assertIn("already has a parent link", self.adopt())
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0], 3)
+
+    def test_no_sessions_row_counts_as_live(self):
+        self.conn.execute("DELETE FROM sessions WHERE session_id=?", (C,))
+        self.assertIn("got a copy of live bbbb2222's parent link", self.adopt())
+        self.assertEqual(ledger.get_link(self.conn, K)["parent_sid"], C)
+        self.assertEqual(ledger.get_link(self.conn, C)["parent_sid"], P)
+
+    def test_live_then_ended(self):
+        self.adopt()
+        self.conn.execute("UPDATE sessions SET state='ended', ended_at=1 WHERE session_id=?", (C,))
+        self.assertEqual(self.adopt(), "adopt-fork: eeee5555 took over from ended bbbb2222: 1 child (tags kept)")
+        self.assertEqual(ledger.get_link(self.conn, X)["parent_sid"], P)
+        self.assertEqual(ledger.get_link(self.conn, C)["parent_sid"], P)
+        self.assertEqual(ledger.get_link(self.conn, K)["parent_sid"], X)
+        self.assertEqual(self.adopt(), "adopt-fork: eeee5555: nothing to adopt from ended bbbb2222")
+
+    def test_bad_input_and_family_main_always_exit_0(self):
+        self.assertIn("nothing done", self.adopt("x", C))
+        self.assertIn("nothing done", self.adopt(C, C))
+        self.insert(session_id="abababab-1111-4222-8333-444444444444", state="idle")
+        self.assertIn("has no parent link", self.adopt(X, "abababab-1111-4222-8333-444444444444"))
+        out = []
+        self.assertEqual(family.family_main(["adopt-fork", X, C], out=out.append), 0)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(family.family_main(["adopt-fork"], out=out.append), 0)
+        self.assertIn("usage", out[-1])
+        with mock.patch.object(family, "adopt_fork", side_effect=KeyboardInterrupt):
+            self.assertEqual(family.family_main(["adopt-fork", X, C], out=out.append), 0)
+        self.assertIn("nothing done (KeyboardInterrupt", out[-1])
+        os.environ["CC_SESSIONS_DB"] = os.path.join(self.tmp, "nope", "x", "y.db")
+        with mock.patch.object(ledger, "connect", side_effect=ledger.LedgerError("no ledger")):
+            self.assertEqual(family.family_main(["adopt-fork", X, C], out=out.append), 0)
+        self.assertEqual(family.family_main(["nope"], err=out.append), 2)
+
+    def test_cli_and_an_old_ledger(self):
+        self.conn.execute("DROP TABLE links")
+        self.conn.execute("DROP TABLE reports")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["family", "adopt-fork", X, C]), 0)
+        self.assertEqual(out.getvalue(), "adopt-fork: eeee5555: live bbbb2222 has no parent link; nothing done\n")
+
+
+class ClearBlock(TempEnv):
+    """family-hook on source clear waits for the parallel SessionStart hook's carry."""
+
+    def hook(self, sid, **kw):
+        out = io.StringIO()
+        stdin = io.BytesIO(json.dumps({"session_id": sid, "source": "clear"}).encode())
+        self.assertEqual(family.hook_main(stdin, out, **kw), 0)
+        return out.getvalue()
+
+    def test_the_block_appears_when_the_carry_lands_late(self):
+        import threading
+        self.insert(session_id=P, title="Parent task", state="idle")
+        ledger.add_link(self.conn, C, P, "independent")
+
+        def carry():
+            time.sleep(0.3)
+            conn = ledger.connect(self.db)
+            with ledger.tx(conn):
+                conn.execute("INSERT INTO sessions(session_id, state, source) VALUES (?, 'idle', 'hook')", (X,))
+                ledger.move_family(conn, C, X)
+            conn.close()
+        t = threading.Thread(target=carry)
+        t.start()
+        try:
+            text = self.hook(X)
+        finally:
+            t.join()
+        self.assertIn("=== PARENT SESSION (cc-sessions) ===", text)
+        self.assertEqual(ledger.get_link(self.conn, X)["parent_sid"], P)
+
+    def test_no_row_ever_is_silent_within_the_wait(self):
+        clock = [0.0]
+        self.assertEqual(self.hook(X, clock=lambda: clock[0],
+                                   sleep=lambda s: clock.__setitem__(0, clock[0] + s)), "")
+        self.assertGreaterEqual(clock[0], family.CLEAR_WAIT_S)
+        self.assertLess(clock[0], family.CLEAR_WAIT_S + 0.5)
+        t0 = time.time()
+        self.assertEqual(self.hook(X), "")
+        self.assertLess(time.time() - t0, family.CLEAR_WAIT_S + 1.0)
+
+    def test_other_sources_do_not_wait(self):
+        clock = [0.0]
+        out = io.StringIO()
+        stdin = io.BytesIO(json.dumps({"session_id": X, "source": "startup"}).encode())
+        family.hook_main(stdin, out, clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        self.assertEqual((out.getvalue(), clock[0]), ("", 0.0))

@@ -471,3 +471,64 @@ class SpawnTitle(TempEnv):
                 mock.patch("sys.stdout"):
             self.assertEqual(T.cmd_new(self.cfg, self.conn, a), 0)
         self.assertEqual(ledger.get(self.conn, "new-sid")["title"], "Stripe tax")
+
+
+class FollowClear(Base):
+    """A session /clear replaced is reached under its successor's id (dotclaude#535 phase 2)."""
+    OLD = "aaaa1111-1111-4222-8333-444444444444"
+    NEW = "aaaa9999-1111-4222-8333-444444444444"
+    PROC = {"pid": 4100, "pid_start": 1700000000, "tty": "ttys041", "interactive": True}
+
+    def start(self, sid, source, now):
+        ledger.apply_event(self.conn, "SessionStart", {"session_id": sid, "source": source,
+                                                       "session_title": "Parent task"}, dict(self.PROC), now)
+
+    def find(self, target):
+        return peer.find(self.conn, target, self.sessions, reg_fn=self.reg, verdict_fn=lambda c: "fresh",
+                         clock=lambda: 0.0, sleep=lambda s: None)
+
+    def test_an_old_id_reaches_the_live_successor(self):
+        self.start(self.OLD, "startup", 100.0)
+        self.start(self.NEW, "clear", 200.0)
+        self.entry(4100, self.NEW, "Parent task")
+        code, name, msg, sid, _ = self.find("aaaa1111")
+        self.assertEqual((code, name, sid), (peer.FOUND, "Parent task", self.NEW))
+        third = "aaaa7777-1111-4222-8333-444444444444"
+        self.start(third, "clear", 300.0)
+        self.entry(4100, third, "Parent task")
+        self.assertEqual(self.find("aaaa1111")[3], third)
+        self.assertEqual(ledger.successor(self.conn, self.OLD), third)
+
+    def test_an_in_app_resume_is_not_followed(self):
+        self.start(self.OLD, "startup", 100.0)
+        self.start(self.NEW, "resume", 200.0)
+        self.assertEqual(self.find("aaaa1111")[0], peer.GONE_FOR_GOOD)
+        self.assertEqual(ledger.successor(self.conn, self.OLD), self.OLD)
+
+    def test_a_loop_is_guarded(self):
+        for sid in (self.OLD, self.NEW):
+            self.insert(session_id=sid, state="superseded", ended_at=1.0, title="Looped")
+        for sid, by, ts in ((self.OLD, self.NEW, 10.0), (self.NEW, self.OLD, 20.0)):
+            ledger.add_event(self.conn, sid, "superseded", {"by": by}, ts)
+            ledger.add_event(self.conn, by, "SessionStart", {"source": "clear"}, ts)
+        self.assertEqual(ledger.successor(self.conn, self.OLD), self.OLD)
+        self.assertEqual(self.find("aaaa1111")[0], peer.GONE_FOR_GOOD)
+
+    def test_the_resend_after_an_old_id_reports_to_the_new_parent(self):
+        self.start(self.OLD, "startup", 100.0)
+        kid = "bbbb2222-1111-4222-8333-444444444444"
+        ledger.add_link(self.conn, kid, self.OLD, "independent")
+        self.start(self.NEW, "clear", 200.0)
+        self.entry(4100, self.NEW, "Parent task")
+        a = argparse.Namespace(target="aaaa1111", no_wake=False, timeout=1.0, json=False, from_sid=kid,
+                               note="DONE: finished")
+        out = []
+        real = peer.registry
+        with mock.patch.object(peer, "registry", lambda d: real(self.sessions, tree=self.tree)):
+            self.assertEqual(peer.cmd(self.cfg, self.conn, a, out=out.append, err=out.append), peer.FOUND)
+            self.assertEqual(ledger.report_summary(self.conn, kid), (None, False), "the hook denies; no send yet")
+            a.target = "Parent task"
+            self.assertEqual(peer.cmd(self.cfg, self.conn, a, out=out.append, err=out.append), peer.FOUND)
+        self.assertEqual(out, ["Parent task", "Parent task"])
+        rep, done = ledger.report_summary(self.conn, kid)
+        self.assertEqual((rep["parent_sid"], rep["kind"], done), (self.NEW, "DONE", True))

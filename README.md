@@ -138,8 +138,12 @@ cc-sessions hibernate <sid>|--all-idle   ask the daemon (explicit: skips pressur
 cc-sessions wake <sid>|--all         resume in the original tab, or a new tab if it is gone
 cc-sessions pending <transcript>     {"pending": [...], "last_text": "..."}; unreadable = pending
 cc-sessions children [<parent id|title>] [--all] [--json]   sessions this one started (default: $CLAUDE_CODE_SESSION_ID)
+cc-sessions children rename <child> "<title>"   parent only: a new title, applied at the child's next turn
+cc-sessions children close <child> [--keep-tab] parent only: hibernate the child and close its tab
 cc-sessions parent [<sid>]           the session that started this one, the relation, why, the chain
 cc-sessions family-hook              SessionStart hook: the parent/children context (never fails)
+cc-sessions family adopt-fork <copy> <original>   hand a parent link on to a fork copy (always exits 0)
+cc-sessions peer <target> [--from <sid> --note <text>]   with --from: record a child's report to its parent
 cc-sessions holds <path> [-v]        exit 0 held, 1 free, 2 ledger unreadable (treat != 1 as held)
 cc-sessions restore [--auto] [--dry-run] [--dismiss] [--snapshot PATH] [--limit N] [--include-hibernated] [--max-age-days N]
 cc-sessions tabs [--json]            tab snapshots, and what restore would open now
@@ -283,8 +287,64 @@ turn whose title already carries the tag, so a rewrite that keeps changing the t
 at session start: a title set there leaves the registry name stale. Every hook event also records
 the payload's `session_title` as the ledger title, so the title column follows hand renames.
 
-The table is additive: the schema version is unchanged and code without it ignores it. A column
-added later (`heal_input`, `heal_total`) is added to an existing table the first time it is needed.
+**Reports.** `cc-sessions peer <target> --from <session_id> --note <text>` records a report when
+`--from` is a linked child and the target resolves to its parent: the kind comes from a leading
+`DONE:`, `BLOCKED:` or `UPDATE:` (any case, after whitespace or markdown such as `**DONE**:`), else
+`NOTE`, and the first 300 characters are kept. It records only a send that goes through: the
+session is found live under the very name it was sent to (compared as the SendMessage hook does:
+a trailing ` [ref]` dropped, any case), never a deny-and-resend, an unreachable or an ended one.
+The same child, kind and text within 5 minutes is recorded once, as a backstop. Recording never
+changes peer's output or exit code, and a failure is only logged. `children` shows each child's
+last report (`DONE 2h ago: <first 60 characters>`) and the CHILD SESSIONS block appends it to the
+child's line. A child that ended without a DONE stays in the default `children` list as
+`ended, no report (cc-sessions replies <id8> --open)`, worked out at read time; the block lists
+children that have not ended only.
+
+**Rename.** `cc-sessions children rename <child> "<title>"` (an 8-char or full id, looked up among
+the caller's children) stores the title in `links.title_want`. Only the child's parent may run it
+(`$CLAUDE_CODE_SESSION_ID` is the link's parent), or the owner from a plain shell with no such
+variable; anyone else is refused with exit 1. Every cc-sessions surface shows `<title> ^<parent8>`
+at once, and a hibernated child's `[zz]` tab is re-titled through the daemon's `title` request.
+The real name follows at the child's next turn: the UserPromptSubmit heal sends the wanted title
+(with the same caps) until `session_title` carries it, then `title_want` is cleared, so a later
+`/rename` by the child heals as usual. A wanted title sent 3 times without landing is dropped too,
+and the ordinary tag heal takes over. Whitespace in the title is collapsed. A message from the parent is a turn, so rename, then
+SendMessage, applies it at once.
+
+**Close.** `cc-sessions children close <child> [--keep-tab]`, parent only as for rename, queues the
+daemon's guarded `hibernate` request and waits up to 20 s for its result. When the daemon keeps the
+session, nothing is closed and its reason is printed (the request's `kept: <reason>`, or for an
+older daemon the matching log line), exit 1. With no answer the request is cancelled (the daemon
+skips a cancelled request and never overwrites a cancel); if the daemon finished it first, its
+result is used. Then the tab is closed through `cc-tabs close-idle
+--days 0 --only <sid>`, with that command's refusals (the current tab, a split, pinned, grouped, a
+foreground job) reported; a hibernated child with no open tab (`no open tab for <sid>`) counts as
+closed. The link is stamped `closed_at` and `closed_how` (`tab closed`, or
+`hibernated, tab kept` with `--keep-tab`); the child stays in the default `children` list labelled
+`tab closed`, and the stamp clears when the child starts or takes a prompt again (`cc-tabs open`,
+a wake, a SendMessage). Its worktree, branch and transcript are untouched.
+
+**Clear carry.** A `/clear` (or `/new`) gives a session a new id in the same process: SessionStart
+source `clear` supersedes the old row, and in that same transaction the old id's link as a child
+moves to the new id, its children are re-pointed to the new id, and their reports follow. A
+child's tag stays the 8-char id it was named with (`links.parent_tag`; a link without one uses
+`parent_sid[:8]`), so a parent's `/clear` renames none of its children; reports go to the parent's
+current id. `cc-sessions peer` follows the same chain (`superseded {"by"}` events whose successor
+started with source `clear`, with a loop guard), so a parent is still reached by its old id. On
+source `clear`, `family-hook` waits up to 2 s for the new id's sessions row (written in the same
+transaction as the carry by the SessionStart hook running in parallel) before it renders the blocks.
+A carry that fails is rolled back alone and leaves a `carry_failed` event.
+
+**Adopt a fork.** `cc-sessions family adopt-fork <copy_sid> <orig_sid>` hands the family on to a
+fork copy (an account switch). When the original has ended (an original with no sessions row
+counts as live), the copy takes its parent link and its
+children are re-pointed to the copy, tags unchanged; when the original is still live, the copy gets
+a copy of its parent link only. It is idempotent, prints one line saying what it did, never raises
+and always exits 0. `family-hook` is unchanged.
+
+The tables are additive: the schema version is unchanged and code without them ignores them. A
+column added later (`heal_input`, `heal_total`, `parent_tag`) is added to an existing table the
+first time it is needed, and a ledger without the `reports` table reads as having no reports.
 
 ### restore
 

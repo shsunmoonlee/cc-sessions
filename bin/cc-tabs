@@ -564,8 +564,10 @@ def refusal(win, tab, pane, rows, doc, events_fn, days, now):
                                        procs.identity_probe, lambda: procs.foreground_job(pane["tty"]))
 
 
-async def close_candidates(cfg, conn, app, days, now=None, only=None):
-    """[(tab, pane, row)] that pass every refusal now. `only`: session ids, at most these."""
+async def close_candidates(cfg, conn, app, days, now=None, only=None, refused=None, seen=None):
+    """[(tab, pane, row)] that pass every refusal now. `only`: session ids, at most these;
+    `refused`: a list that gets (row, why) for each of those that a refusal keeps; `seen`: a
+    set that gets each of those found in an open tab."""
     doc = tabgroups.load(cfg)  # raises when unreadable: it hides who is grouped or pinned
     now = time.time() if now is None else now
     await app.async_refresh()
@@ -576,8 +578,12 @@ async def close_candidates(cfg, conn, app, days, now=None, only=None):
         for t in await window_tabs(win):
             for pane in t["panes"]:
                 row, why = refusal(win, t["tab"], pane, rows, doc, lambda s: events, days, now)
+                if seen is not None and only is not None and row and row["session_id"] in only:
+                    seen.add(row["session_id"])
                 if not why and (only is None or row["session_id"] in only):
                     closing.append((t["tab"], pane, row))
+                elif why and refused is not None and only is not None and row and row["session_id"] in only:
+                    refused.append((row, why))
     return closing
 
 
@@ -606,11 +612,16 @@ async def close_recheck(cfg, conn, app, days, tab, pane, row):
 async def close_idle(cfg, conn, app, days, dry_run=False, out=print, now=None, only=None):
     """-> tabs closed (or that would be). Each is re-checked right before it closes; close_refusal
     is the whole rule. The ledger row stays hibernated, so the picker and `wake` still reach it."""
-    closing = await close_candidates(cfg, conn, app, days, now, only)
-    links = family.safe_links(conn) if closing else {}
+    refused, seen = [], set()
+    closing = await close_candidates(cfg, conn, app, days, now, only, refused, seen)
+    for sid in sorted((only or set()) - seen):
+        out("  no open tab for %s" % sid)
+    links = family.safe_links(conn) if closing or refused else {}
 
     def shown(row, width):
         return activity.display_title(row, links.get(row["session_id"]), width)
+    for row, why in refused:
+        out("  kept %s: %s" % (shown(row, 60), why))
     if dry_run:
         for _, _, row in closing:
             out("  %s" % shown(row, 70))

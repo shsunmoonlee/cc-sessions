@@ -1547,6 +1547,7 @@ class Daemon(object):
         self.sleep = asyncio.sleep
         self.sort_last_pass = 0.0  # start of the last pass (the floor when no window gates)
         self.request_hold = {}  # request id -> not before this (a REQUEST_RETRY waits its turn)
+        self.kept_why = {}  # session id -> why an explicit pick kept it (the hibernate request's result)
         self.said = set()  # one-time warnings already logged
         self.sort_wake, self.request_wake = Wake(), Wake()
         self.watch = None  # LedgerWatch, started by run_loops
@@ -2149,6 +2150,9 @@ class Daemon(object):
         focus = await self.snapshot()
         self.stamp_visibility(focus)
         cands, kept, rss, titles = await self.policy(focus, rows, explicit, exclude, cfg=policy_cfg)
+        if explicit:
+            for r, w in kept:
+                self.kept_why[r["session_id"]] = w
         if not cands:
             said = ("none", tuple(sorted((r["session_id"][:8], w) for r, w in kept)))
             # the idle pass finds nothing on most ticks: only the pressure pass logs keeps
@@ -2440,6 +2444,12 @@ class Daemon(object):
                 if now < hold.get(req["id"], 0) <= now + REQUEST_POLL_S:
                     retry += 1
                     continue
+            # the rows were read before earlier requests awaited: one may have been cancelled
+            # since (`children close` gives up after its wait)
+            if self.conn.execute("SELECT done_at FROM requests WHERE id=?", (req["id"],)).fetchone()[0] is not None:
+                if hold is not None:
+                    hold.pop(req["id"], None)
+                continue
             try:
                 result = await self.do_request(req)
             except ConnectionLost:
@@ -2453,7 +2463,7 @@ class Daemon(object):
                     hold[req["id"]] = self.clock() + REQUEST_POLL_S
                 continue
             with ledger.tx(self.conn):
-                self.conn.execute("UPDATE requests SET done_at=?, result=? WHERE id=?",
+                self.conn.execute("UPDATE requests SET done_at=?, result=? WHERE id=? AND done_at IS NULL",
                                   (time.time(), result, req["id"]))
             if hold is not None:
                 hold.pop(req["id"], None)
@@ -2481,8 +2491,10 @@ class Daemon(object):
             row = ledger.get(self.conn, sid)
             if not row:
                 return "unknown session"
+            self.kept_why.pop(sid, None)
             out = await self.pick_and_evict(free, rows=[row], explicit=True)
-            return out or "kept (see log)"
+            why = self.kept_why.pop(sid, None)
+            return out or ("kept: %s" % why if why else "kept (see log)")
         if kind == "hibernate-all-idle":
             one, outcomes = await self.evict_pass(free)
             with self.busy():

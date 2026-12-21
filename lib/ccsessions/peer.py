@@ -189,7 +189,8 @@ def find(conn, target, sessions_dir, wake=True, timeout=20.0, step=0.5, clock=ti
         rows = rows[:5]
         return AMBIGUOUS, None, "%r matches %d sessions by %s: %s. Send to one by its 8-char id." % (
             target, len(sids), how, "; ".join(describe(r, reg) for r in rows)), None, None
-    sid = sids[0]
+    # a session /clear replaced lives on under its successor's id (ledger.successor)
+    sid = ledger.successor(conn, sids[0])
     row = ledger.get(conn, sid) or {"session_id": sid}
     title = row.get("title") or sid[:8]
     if sid in reg:
@@ -229,6 +230,41 @@ def add_arguments(p):
     p.add_argument("--no-wake", action="store_true", help="report a hibernated session, do not wake it")
     p.add_argument("--timeout", type=float, default=20.0, help="seconds to wait for a woken session")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--from", dest="from_sid", metavar="SESSION_ID",
+                   help="the sending session: a message from a child to its parent is recorded as a report")
+    p.add_argument("--note", metavar="TEXT", help="with --from: the message (its first 300 characters are kept)")
+
+
+def send_base(name):
+    """The form the SendMessage hook compares names in: a trailing ' [ref]' dropped,
+    lowercased (dotclaude hooks/pre-tool-sendmessage.py `base`)."""
+    return strip_ref(name).lower()
+
+
+def goes_through(code, name, target):
+    """The SendMessage hook lets this send through as it is: found live under the very name
+    it was sent to. A deny-and-resend, an unreachable or an ended session is not a send."""
+    return code == FOUND and bool(name) and send_base(name) == send_base(target)
+
+
+def record(cfg, a, sid, writer, code=FOUND, name=None):
+    """With --from: a report row when the send goes through (goes_through) and the resolved
+    session is the sender's parent (family.record_report). Never prints and never raises: a
+    failure is only logged."""
+    try:
+        if not getattr(a, "from_sid", None) or not sid or not getattr(a, "note", None):
+            return None
+        if not goes_through(code, name, a.target):
+            return None
+        return family.record_report(writer(), a.from_sid.strip().lower(), sid, a.note)
+    except Exception as exc:
+        try:
+            from . import cli
+            cli.log_line(cfg, "peer: report from %s not recorded: %s: %s" % (
+                str(a.from_sid)[:8], type(exc).__name__, exc))
+        except Exception:
+            pass
+        return None
 
 
 def cmd(cfg, conn, a, out=print, err=None, writer=None):
@@ -236,6 +272,7 @@ def cmd(cfg, conn, a, out=print, err=None, writer=None):
     err = err or (lambda m: print(m, file=sys.stderr))
     code, name, msg, sid, title = find(conn, a.target, cfg.path("claude_sessions"), wake=not a.no_wake,
                                        timeout=a.timeout, writer=writer)
+    record(cfg, a, sid, writer or (lambda: conn), code, name)
     if a.json:
         out(json.dumps({"code": code, "name": name, "message": msg, "session_id": sid, "title": title}))
     elif name:

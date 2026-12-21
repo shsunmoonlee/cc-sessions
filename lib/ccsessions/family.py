@@ -4,16 +4,21 @@ dependent) and why. The link is the truth; the name tag is a rendering of it: a 
 ends with ` ^<parent8>` (independent) or ` +<parent8>` (dependent).
 
 `family-hook` (SessionStart, every source) gives a child its PARENT SESSION block and a parent
-its CHILD SESSIONS block; `children` and `parent` list the same from a shell.
+its CHILD SESSIONS block; `children` and `parent` list the same from a shell. A child's
+SendMessage to its parent is recorded as a report (`peer --from --note`); the parent can rename
+and close its children (`children rename|close`), and `family adopt-fork` hands a link on to a
+fork copy.
 """
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 
-from . import ENDED, SUPERSEDED, config, ledger
+from . import ENDED, HIBERNATED, SUPERSEDED, config, ledger
 
 INDEPENDENT, DEPENDENT = "independent", "dependent"
 RELATIONS = (INDEPENDENT, DEPENDENT)
@@ -26,10 +31,34 @@ NOT_STARTED_KEEP_S = 600
 HOOK_CAP = 10000
 PARENT_BLOCK_MAX = 12
 DONE_STATES = (ENDED, SUPERSEDED)
+REPORT_KIND = re.compile(r"^[\s*_`>#~-]*(DONE|BLOCKED|UPDATE)[\s*_`~]*:", re.I)
+REPORT_TEXT_MAX = 300
+REPORT_SHOWN = 60
+CLOSE_WAIT_S = 20.0
+HIBERNATE_OK = ("term", "killed")
+TAB_CLOSE_TIMEOUT_S = 90
+CHILD_ACTIONS = ("rename", "close")
+WANT_EMITS_MAX = 3
+CLEAR_WAIT_S = 2.0
+CLEAR_STEP_S = 0.1
 
 
 def p8(link):
+    """The 8-char id the name tag carries: parent_tag (the parent's id when the child was
+    linked, kept when the parent's id changes at a /clear), else the parent's id."""
+    return (link.get("parent_tag") or link.get("parent_sid") or "")[:8].lower()
+
+
+def addr8(link):
+    """The parent's current 8-char id: where reports go."""
     return (link.get("parent_sid") or "")[:8].lower()
+
+
+def wanted(link):
+    """The title the parent asked for with `children rename`, None when none is pending."""
+    w = (link or {}).get("title_want")
+    w = clean_text(w) if isinstance(w, str) else ""
+    return w or None
 
 
 def tag(link):
@@ -68,7 +97,7 @@ def tagged(title, link):
     """The title with its link's tag once, at the end. Idempotent; untouched without a link."""
     if not link or not p8(link):
         return title or ""
-    b = base(title, link)
+    b = wanted(link) or base(title, link)
     return (b + " " + tag(link)) if b else tag(link)
 
 
@@ -81,7 +110,7 @@ def fit(title, link, width):
     room = width - len(tg)
     if room <= 0:
         return tag(link)[:width]
-    return base(title, link)[:room].rstrip() + tg
+    return (wanted(link) or base(title, link))[:room].rstrip() + tg
 
 
 def clean_text(text):
@@ -120,6 +149,10 @@ def title_repair(link, session_title):
     if not link or not p8(link):
         return None
     src = session_title.strip() if isinstance(session_title, str) else ""
+    want = wanted(link)
+    if want:
+        want = want + " " + tag(link)
+        return want if src != want else None
     if not src or not base(src, link):
         return None
     clean = clean_text(src)
@@ -145,6 +178,13 @@ def prompt_title(conn, sid, payload):
     if any(col not in link for col, _ in ledger.LINKS_ADDED):
         ledger.ensure_family(conn)
     src = payload.get("session_title")
+    if wanted(link) and ((isinstance(src, str) and base(clean_text(src.strip()), link) == wanted(link))
+                         or (link.get("want_emits") or 0) >= WANT_EMITS_MAX):
+        # the rename the parent asked for has landed, or was sent WANT_EMITS_MAX times and
+        # never did: from now on a hand /rename heals as usual
+        ledger.set_title_want(conn, sid, None)
+        link["title_want"] = None
+    from_want = bool(wanted(link))
     want = title_repair(link, src)
     streak = link.get("heal_streak") or 0
     total = link.get("heal_total") or 0
@@ -156,11 +196,14 @@ def prompt_title(conn, sid, payload):
         elif not converged and (streak or last is not None):
             ledger.set_heal_streak(conn, sid, 0, None)
         return None
+    src = src if isinstance(src, str) else ""
     if last is None or not (src.startswith(last) or last.startswith(src)):
         streak = 0
     if streak >= HEAL_MAX or total >= HEAL_TOTAL_MAX:
         return None
     ledger.set_heal_streak(conn, sid, streak + 1, src, total=total + 1)
+    if from_want:
+        ledger.count_want_emit(conn, sid)
     return want
 
 
@@ -225,6 +268,49 @@ def is_done(row):
     return bool(row) and (row.get("ended_at") is not None or row.get("state") in DONE_STATES)
 
 
+def live_label(k, now):
+    """live_of, or how and since when the parent closed it ('tab closed 5m')."""
+    if k.get("closed_at") and not is_done(k.get("row")):
+        return "%s %s" % (k.get("closed_how") or "closed", _age(now, k["closed_at"]))
+    return live_of(k.get("row"), now)
+
+
+def report_kind(text):
+    """DONE, BLOCKED or UPDATE from a leading 'DONE:' (any case, after whitespace and markdown
+    such as '**DONE**:'), else NOTE."""
+    m = REPORT_KIND.match(text or "")
+    return m.group(1).upper() if m else "NOTE"
+
+
+def record_report(conn, child_sid, target_sid, note, now=None):
+    """`peer --from <child> --note <text>`: a reports row when `target_sid` is the child's
+    parent. -> the kind recorded; None when it is not the parent, there is no text, or the same
+    report came within ledger.REPORT_DEDUPE_S."""
+    text = (note or "").strip()[:REPORT_TEXT_MAX]
+    if not child_sid or not target_sid or not text:
+        return None
+    link = ledger.get_link(conn, child_sid)
+    if not link or link["parent_sid"] != target_sid:
+        return None
+    kind = report_kind(text)
+    return kind if ledger.add_report(conn, child_sid, target_sid, kind, text, now) else None
+
+
+def report_text(rep, now):
+    """'DONE 2h ago: <the first 60 characters, without the kind prefix>'."""
+    t = rep.get("text") or ""
+    if rep.get("kind") != "NOTE":
+        t = REPORT_KIND.sub("", t, count=1)
+    t = " ".join(t.split())
+    if len(t) > REPORT_SHOWN:
+        t = t[:REPORT_SHOWN - 3].rstrip() + "..."
+    return "%s %s ago: %s" % (rep.get("kind"), _age(now, rep.get("ts")), t)
+
+
+def no_report(sid):
+    return "ended, no report (cc-sessions replies %s --open)" % sid[:8]
+
+
 def _title(conn, sid, fallback=None):
     row = ledger.get(conn, sid)
     return (row or {}).get("title") or fallback or "", row
@@ -240,12 +326,12 @@ def contract_lines(link, parent_title):
         rel = "an independent child: it is not waiting on you"
     return ("Parent session: %s%s started you as %s (your name ends with %s).\n"
             'Report DONE (when finished) or BLOCKED (when you need it) with SendMessage to "%s".'
-            % (p8(link), named, rel, tag(link), p8(link)))
+            % (addr8(link), named, rel, tag(link), addr8(link)))
 
 
 def child_block(conn, sid, link, now=None):
     now = time.time() if now is None else now
-    pid = p8(link)
+    pid = addr8(link)
     ptitle, prow = _title(conn, link["parent_sid"], link.get("parent_title"))
     state = (prow or {}).get("state") or "unknown"
     dep = link.get("relation") == DEPENDENT
@@ -289,8 +375,12 @@ def parent_block(conn, sid, now=None, limit=PARENT_BLOCK_MAX):
         return None
     lines = ["=== CHILD SESSIONS (cc-sessions) ==="]
     for k in kids[:limit]:
-        lines.append('- %s "%s" %s, %s' % (k["child_sid"][:8], tagged(shown_title(k), k),
-                                           k["relation"], live_of(k["row"], now)))
+        line = '- %s "%s" %s, %s' % (k["child_sid"][:8], tagged(shown_title(k), k),
+                                     k["relation"], live_label(k, now))
+        last, _ = ledger.report_summary(conn, k["child_sid"])
+        if last:
+            line += "; last report %s" % report_text(last, now)
+        lines.append(line)
     more = len(kids) - limit
     lines.append("All of them: cc-sessions children%s" % (" (%d more not shown)" % more if more > 0 else ""))
     lines += ["Message one with SendMessage to its 8-char id. DONE/BLOCKED from a dependent child: act on it;",
@@ -314,11 +404,24 @@ def context(conn, sid, now=None):
     return text
 
 
-def hook_main(stdin=None, out=None):
+def wait_for_carry(conn, sid, clock=time.monotonic, sleep=time.sleep, wait_s=CLEAR_WAIT_S):
+    """Source clear: `cc-sessions hook SessionStart` runs in parallel and carries the family
+    to the new id in the same transaction that writes its sessions row, so wait (up to
+    `wait_s`) for that row before reading the links. -> whether the row appeared."""
+    end = clock() + wait_s
+    while ledger.get(conn, sid) is None:
+        if clock() >= end:
+            return False
+        sleep(CLEAR_STEP_S)
+    return True
+
+
+def hook_main(stdin=None, out=None, clock=time.monotonic, sleep=time.sleep):
     """`cc-sessions family-hook`: SessionStart additionalContext from one read-only ledger
-    read. Prints nothing for a session with no family; never fails. No sessionTitle here: a
-    SessionStart title leaves the registry name stale, and the identical title at the next
-    prompt cannot fix it (probe 5); the heal is UserPromptSubmit's alone."""
+    read (on source clear, after waiting for the carried link). Prints nothing for a session
+    with no family; never fails. No sessionTitle here: a SessionStart title leaves the
+    registry name stale, and the identical title at the next prompt cannot fix it (probe 5);
+    the heal is UserPromptSubmit's alone."""
     try:
         raw = (stdin or sys.stdin.buffer).read(1024 * 1024)
         payload = json.loads(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw)
@@ -328,6 +431,8 @@ def hook_main(stdin=None, out=None):
         cfg = config.load()
         conn = ledger.connect(cfg.path("db"), readonly=True)
         try:
+            if payload.get("source") == "clear":
+                wait_for_carry(conn, sid.lower(), clock, sleep)
             text = context(conn, sid.lower())
         finally:
             conn.close()
@@ -373,9 +478,21 @@ def _target(a):
 
 
 def add_children_arguments(p):
-    p.add_argument("target", nargs="?", default=None, help="parent id or title; default: this session")
+    p.add_argument("target", nargs="?", default=None,
+                   help="parent id or title; default: this session. Also: children rename <child> <title>, "
+                        "children close <child> [--keep-tab]")
     p.add_argument("--all", action="store_true", help="ended children, and ones that never started, too")
     p.add_argument("--json", action="store_true")
+
+
+def add_rename_arguments(p):
+    p.add_argument("child", help="the child's 8-char or full session id")
+    p.add_argument("title", help="its new title (the tag is added)")
+
+
+def add_close_arguments(p):
+    p.add_argument("child", help="the child's 8-char or full session id")
+    p.add_argument("--keep-tab", action="store_true", help="hibernate it, leave its tab open")
 
 
 def add_parent_arguments(p):
@@ -383,17 +500,28 @@ def add_parent_arguments(p):
 
 
 def children_data(conn, sid, include_done=False, now=None):
+    """The children that have not ended, plus the ones that ended without a DONE report (with
+    `include_done`: every one)."""
     now = time.time() if now is None else now
     out = []
     for k in ledger.children(conn, sid):
         row = k["row"] or {}
-        if not include_done and (is_done(k["row"]) or not listed(k, now)):
+        done = is_done(k["row"])
+        last, has_done = ledger.report_summary(conn, k["child_sid"])
+        silent = done and not has_done
+        if not include_done and ((done and not silent) or not listed(k, now)):
             continue
         out.append({"session_id": k["child_sid"], "relation": k["relation"],
                     "state": row.get("state") or "not started",
                     "state_age_s": (now - row["state_since"]) if row.get("state_since") else None,
+                    "live": live_label(k, now), "ended": done,
                     "title": shown_title(k), "tagged_title": tagged(shown_title(k), k),
-                    "reason": k.get("reason"), "created_at": k.get("created_at")})
+                    "title_want": k.get("title_want"),
+                    "reason": k.get("reason"), "created_at": k.get("created_at"),
+                    "closed_at": k.get("closed_at"), "closed_how": k.get("closed_how"),
+                    "last_report": ({"kind": last["kind"], "ts": last["ts"], "text": last["text"]}
+                                    if last else None),
+                    "note": no_report(k["child_sid"]) if silent else None})
     return out
 
 
@@ -409,10 +537,276 @@ def cmd_children(cfg, conn, a, out=print, err=None):
         out(json.dumps(rows, indent=1))
         return 0
     ptitle = _title(conn, sid)[0]
-    out('children of %s "%s": %d%s' % (sid[:8], ptitle, len(rows), "" if a.all else " not ended"))
+    if a.all:
+        count = "%d" % len(rows)
+    else:
+        silent = sum(1 for r in rows if r["ended"])
+        count = "%d not ended%s" % (len(rows) - silent, ", %d ended without a report" % silent if silent else "")
+    out('children of %s "%s": %s' % (sid[:8], ptitle, count))
     for r in rows:
-        live = r["state"] + (" " + _age(now, now - r["state_age_s"]) if r["state_age_s"] is not None else "")
-        out("%-8s %-11s %-16s %s" % (r["session_id"][:8], r["relation"], live, r["tagged_title"]))
+        out("%-8s %-11s %-16s %s" % (r["session_id"][:8], r["relation"], r["live"], r["tagged_title"]))
+        if r["last_report"]:
+            out("%8s %s" % ("", report_text(r["last_report"], now)))
+        if r["note"]:
+            out("%8s %s" % ("", r["note"]))
+    return 0
+
+
+# ------------------------------------------------------------------ children rename, close
+
+def _caller():
+    return (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip().lower()
+
+
+def own_child(conn, ref, caller):
+    """-> (link, error, exit code). `ref`: an 8-char or longer id prefix, looked up among the
+    caller's children (every child when there is no caller: the owner in a plain shell)."""
+    r = (ref or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{8}[0-9a-f-]*$", r):
+        return None, "give the child's 8-char or full session id, not %r" % (ref or ""), 2
+    hits = [l for l in ledger.all_links(conn).values() if l["child_sid"].lower().startswith(r)]
+    mine = [l for l in hits if not caller or l["parent_sid"].lower() == caller]
+    if len(mine) == 1:
+        return mine[0], None, 0
+    if mine:
+        return None, "%r matches %d children: %s" % (ref, len(mine), ", ".join(l["child_sid"][:8] for l in mine[:5])), 2
+    if hits:
+        return None, ("%s is not a child of this session (%s): only its parent %s, or the owner from a plain "
+                      "shell, may do that" % (hits[0]["child_sid"][:8], caller[:8], addr8(hits[0]))), 1
+    return None, "no child %r%s" % (ref, " of this session (%s)" % caller[:8] if caller else ""), 2
+
+
+def cmd_rename(cfg, conn, a, out=print, err=None):
+    """Stores links.title_want: every cc-sessions surface shows it at once, a hibernated child's
+    [zz] tab is re-titled through the daemon, and the child's next UserPromptSubmit sets it."""
+    err = err or (lambda m: print(m, file=sys.stderr))
+    link, why, rc = own_child(conn, a.child, _caller())
+    if not link:
+        err("cc-sessions children rename: %s" % why)
+        return rc
+    title = " ".join(clean_text(base(a.title or "", link)).split())
+    if not title:
+        err("cc-sessions children rename: the title needs words besides the tag")
+        return 2
+    child = link["child_sid"]
+    ledger.set_title_want(conn, child, title)
+    link["title_want"] = title
+    out('renamed %s to "%s"' % (child[:8], tagged(title, link)))
+    row = ledger.get(conn, child)
+    if row and row.get("state") == HIBERNATED:
+        rid = ledger.add_request(conn, "title", child)
+        out("its [zz] tab is re-titled by the daemon (request #%d)" % rid)
+    out("applied at the child's next turn; SendMessage it to apply now")
+    return 0
+
+
+def log_reason(path, sid8, since, tail=262144):
+    """The daemon's last keep reason for `sid8` logged at or after `since` (an older daemon
+    answers a hibernate request with only 'kept (see log)'), None when none is found."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - tail))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    keep = "keep %s: " % sid8
+    cand = re.compile(r"(?:\(|; )%s ([^;)]+)" % re.escape(sid8))
+    for line in reversed(lines):
+        try:
+            ts = time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        if ts < since - 2:
+            return None
+        if keep in line:
+            return line.split(keep, 1)[1].strip()
+        if "no eviction candidate" in line:
+            m = cand.search(line)
+            if m:
+                return m.group(1).strip()
+    return None
+
+
+def daemon_reason(cfg, result, sid8, since):
+    if result.startswith("kept: "):
+        return result[len("kept: "):]
+    why = log_reason(cfg.path("log"), sid8, since)
+    return "%s (%s)" % (result, why) if why else result
+
+
+def cc_tabs_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for up in (("..", ".."), ("..", "..", "..")):
+        c = os.path.normpath(os.path.join(here, *(up + ("bin", "cc-tabs"))))
+        if os.path.isfile(c):
+            return c
+    return shutil.which("cc-tabs")
+
+
+def close_tab(cfg, sid):
+    """-> (closed, why not). The guarded tab close: `cc-tabs close-idle --days 0 --only <sid>`,
+    which refuses the current tab, a split, a pinned or grouped tab and a foreground job."""
+    path = cc_tabs_path()
+    if not path:
+        return False, "cc-tabs not found"
+    try:
+        r = subprocess.run([path, "close-idle", "--days", "0", "--only", sid], capture_output=True,
+                           text=True, timeout=TAB_CLOSE_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, "cc-tabs close-idle failed: %s" % exc
+    if re.search(r"^closed [1-9]\d* tabs", r.stdout or "", re.M):
+        return True, None
+    if re.search(r"^\s*no open tab for %s\s*$" % re.escape(sid), r.stdout or "", re.M):
+        return True, "no open tab"
+    said = [l.strip() for l in (r.stdout or "").splitlines() + (r.stderr or "").splitlines()
+            if l.strip() and not re.match(r"^closed 0 tabs", l.strip())]
+    return False, "; ".join(said) or ("cc-tabs closed no tab (no open tab found for it, or the current tab, a "
+                                     "split, pinned, grouped or a foreground job)")
+
+
+def cmd_close(cfg, conn, a, out=print, err=None, clock=time.time, sleep=time.sleep, tab_closer=None,
+              wait_s=CLOSE_WAIT_S):
+    """Hibernate the child through the daemon's guarded request, then close its tab through
+    the guarded tab close. It stays listed, labelled 'tab closed', until it starts again."""
+    err = err or (lambda m: print(m, file=sys.stderr))
+    link, why, rc = own_child(conn, a.child, _caller())
+    if not link:
+        err("cc-sessions children close: %s" % why)
+        return rc
+    child = link["child_sid"]
+    c8 = child[:8]
+    row = ledger.get(conn, child)
+    if not row:
+        err("cc-sessions children close: %s has not started; nothing to close" % c8)
+        return 1
+    if is_done(row):
+        err("cc-sessions children close: %s has ended (%s); nothing to close" % (c8, row.get("state")))
+        return 1
+    if row.get("state") != HIBERNATED:
+        from .cli import daemon_freshness
+        if daemon_freshness(conn)[0] == "stale":
+            err("cc-sessions children close: not closed: the cc-sessions daemon is not running (`cc-sessions doctor`)")
+            return 1
+        since = clock()
+        rid = ledger.add_request(conn, "hibernate", child)
+        end = since + wait_s
+        res = None
+        while True:
+            r = conn.execute("SELECT result FROM requests WHERE id=? AND done_at IS NOT NULL", (rid,)).fetchone()
+            if r:
+                res = r[0] or ""
+                break
+            if clock() >= end:
+                break
+            sleep(0.5)
+        if res is None:
+            res = ledger.cancel_request(conn, rid)
+        if res is None:
+            err("cc-sessions children close: not closed: the daemon did not answer within %gs; request #%d "
+                "cancelled; if the daemon had already started, the child may still hibernate; run close again"
+                % (wait_s, rid))
+            return 1
+        if res not in HIBERNATE_OK or ledger.state_of(conn, child) != HIBERNATED:
+            err("cc-sessions children close: not closed: the daemon kept %s: %s" % (c8, daemon_reason(cfg, res, c8, since)))
+            return 1
+    shown = tagged(shown_title(dict(link, row=ledger.get(conn, child))), link)
+    if a.keep_tab:
+        ledger.set_closed(conn, child, "hibernated, tab kept")
+        out('hibernated %s "%s"; its tab is kept (--keep-tab)' % (c8, shown))
+        return 0
+    ok, why = (tab_closer or close_tab)(cfg, child)
+    if not ok:
+        err("cc-sessions children close: %s is hibernated, but its tab stays open: %s" % (c8, why))
+        return 1
+    ledger.set_closed(conn, child, "tab closed")
+    out('closed %s "%s": hibernated, %s. It stays in `cc-sessions children`; '
+        "`cc-tabs open %s` or a SendMessage brings it back." % (
+            c8, shown, "it had no open tab" if why == "no open tab" else "tab closed", c8))
+    return 0
+
+
+def action_main(cfg, action, argv, out=print, err=None):
+    """`cc-sessions children rename|close ...` (read-write)."""
+    import argparse
+    p = argparse.ArgumentParser(prog="cc-sessions children %s" % action)
+    (add_rename_arguments if action == "rename" else add_close_arguments)(p)
+    a = p.parse_args(argv)
+    conn = ledger.connect(cfg.path("db"))
+    try:
+        return (cmd_rename if action == "rename" else cmd_close)(cfg, conn, a, out=out, err=err)
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------------------ family adopt-fork
+
+def adopt_fork(conn, copy, orig, now=None):
+    """A fork copy (an account switch) takes over for its original. Original ended: the copy
+    takes its parent link, and its children are re-pointed to the copy (their tags unchanged).
+    Original live, or with no sessions row: the copy gets a copy of its parent link only.
+    Idempotent. -> one line."""
+    now = time.time() if now is None else now
+    copy, orig = (copy or "").strip().lower(), (orig or "").strip().lower()
+    if not (ledger.SID_RE.match(copy) and ledger.SID_RE.match(orig)):
+        return "adopt-fork: two full session ids are needed; nothing done"
+    if copy == orig:
+        return "adopt-fork: the copy is the original; nothing done"
+    ledger.ensure_family(conn)
+    orow = ledger.get(conn, orig)
+    ended = is_done(orow)  # no row: nothing says it ended, so it counts as live
+    with ledger.tx(conn):
+        olink, clink = ledger.get_link(conn, orig), ledger.get_link(conn, copy)
+        if ended:
+            moved, kids = ledger.move_family(conn, orig, copy)
+            done = []
+            if moved:
+                done.append("its parent link (%s)" % tag(olink))
+            if kids:
+                done.append("%d child%s (tags kept)" % (kids, "" if kids == 1 else "ren"))
+            if not done:
+                return "adopt-fork: %s: nothing to adopt from ended %s" % (copy[:8], orig[:8])
+            return "adopt-fork: %s took over from ended %s: %s" % (copy[:8], orig[:8], " and ".join(done))
+        if not olink:
+            return "adopt-fork: %s: live %s has no parent link; nothing done" % (copy[:8], orig[:8])
+        if clink:
+            return "adopt-fork: %s already has a parent link (%s); nothing done" % (copy[:8], tag(clink))
+        conn.execute("INSERT INTO links(child_sid, parent_sid, relation, reason, created_at, parent_title, name, "
+                     "parent_tag) VALUES (?,?,?,?,?,?,?,?)",
+                     (copy, olink["parent_sid"], olink["relation"], olink.get("reason"), now,
+                      olink.get("parent_title"), olink.get("name"), p8(olink)))
+        return "adopt-fork: %s got a copy of live %s's parent link (%s); its children stay with %s" % (
+            copy[:8], orig[:8], tag(olink), orig[:8])
+
+
+FAMILY_USAGE = "usage: cc-sessions family adopt-fork <copy_session_id> <original_session_id>"
+
+
+def family_main(argv, out=None, err=None):
+    """`cc-sessions family ...`. adopt-fork never raises and always exits 0 (a hook runs it)."""
+    out = out or print
+    err = err or (lambda m: print(m, file=sys.stderr))
+    if not argv or argv[0] in ("-h", "--help"):
+        out(FAMILY_USAGE)
+        return 0 if argv else 2
+    if argv[0] != "adopt-fork":
+        err("cc-sessions family: unknown command %r; %s" % (argv[0], FAMILY_USAGE))
+        return 2
+    try:
+        if len(argv) != 3:
+            out("adopt-fork: %s; nothing done" % FAMILY_USAGE)
+            return 0
+        cfg = config.load()
+        conn = ledger.connect(cfg.path("db"))
+        try:
+            out(adopt_fork(conn, argv[1], argv[2]))
+        finally:
+            conn.close()
+    except BaseException as exc:  # noqa: B902 - a hook runs it: never fail
+        try:
+            out("adopt-fork: nothing done (%s: %s)" % (type(exc).__name__, exc))
+        except BaseException:  # noqa: B902
+            pass
     return 0
 
 
