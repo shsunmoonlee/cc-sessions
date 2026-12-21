@@ -29,6 +29,15 @@ CREATE TABLE sessions(
 
 SESSIONS_INDEX = "CREATE INDEX IF NOT EXISTS sessions_pid ON sessions(pid, pid_start)"
 
+# parent and child sessions: additive, no user_version bump, so a rollback to code that does
+# not know the table still opens the ledger. Writers call ensure_family; readers treat a
+# missing table as no links.
+LINKS_TABLE = """CREATE TABLE IF NOT EXISTS links(child_sid TEXT PRIMARY KEY, parent_sid TEXT NOT NULL,
+  relation TEXT NOT NULL, reason TEXT, created_at REAL, parent_title TEXT, title_want TEXT,
+  closed_at REAL, closed_how TEXT, name TEXT, heal_streak INTEGER DEFAULT 0)"""
+LINKS_INDEX = "CREATE INDEX IF NOT EXISTS links_parent ON links(parent_sid)"
+CHAIN_MAX = 4
+
 SCHEMA = SESSIONS_TABLE + ";\n" + SESSIONS_INDEX + """;
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts REAL, session_id TEXT,
   event TEXT, detail TEXT);
@@ -39,7 +48,7 @@ CREATE TABLE IF NOT EXISTS evictions(id INTEGER PRIMARY KEY, session_id TEXT, ts
 CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, ts REAL, kind TEXT,
   session_id TEXT, done_at REAL, result TEXT);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-"""
+""" + LINKS_TABLE + ";\n" + LINKS_INDEX + ";\n"
 
 # readers (state, holds, cc-resume) only read sessions columns that v2 already has: they
 # must keep answering on a ledger the running daemon has not migrated yet, or the
@@ -296,6 +305,9 @@ def apply_event(conn, event, payload, proc, now=None, projects=None):
                 fields["launch_cwd"] = payload["cwd"]
         if tpath:
             fields["transcript"] = tpath
+        st = payload.get("session_title")
+        if isinstance(st, str) and st.strip():
+            fields["title"] = st.strip()
         if proc:
             fields["pid"] = proc.get("pid")
             fields["pid_start"] = proc.get("pid_start")
@@ -782,3 +794,87 @@ def set_guid(conn, sid, guid):
     with tx(conn):
         conn.execute("UPDATE sessions SET iterm_guid=? WHERE session_id=? AND "
                      "(iterm_guid IS NULL OR iterm_guid<>?)", (guid, sid, guid))
+
+
+# ------------------------------------------------------------------ parent and child links
+
+def ensure_family(conn):
+    """Create the links table when missing (a ledger made before it existed)."""
+    conn.execute(LINKS_TABLE)
+    conn.execute(LINKS_INDEX)
+
+
+def _no_table(exc):
+    return "no such table" in str(exc)
+
+
+def add_link(conn, child_sid, parent_sid, relation, reason=None, parent_title=None, now=None, name=None):
+    """`name`: the name the child was spawned with, shown until its sessions row exists."""
+    now = time.time() if now is None else now
+    ensure_family(conn)
+    with tx(conn):
+        conn.execute("INSERT INTO links(child_sid, parent_sid, relation, reason, created_at, parent_title, name) "
+                     "VALUES (?,?,?,?,?,?,?)", (child_sid, parent_sid, relation, reason, now, parent_title, name))
+
+
+def set_heal_streak(conn, child_sid, n):
+    with tx(conn):
+        conn.execute("UPDATE links SET heal_streak=? WHERE child_sid=?", (n, child_sid))
+
+
+def remove_link(conn, child_sid):
+    """For a spawn that never opened its tab."""
+    try:
+        with tx(conn):
+            conn.execute("DELETE FROM links WHERE child_sid=?", (child_sid,))
+    except sqlite3.OperationalError as exc:
+        if not _no_table(exc):
+            raise
+
+
+def get_link(conn, child_sid):
+    """The link of `child_sid` (a dict), None when it has none."""
+    try:
+        return row_dict(conn.execute("SELECT * FROM links WHERE child_sid=?", (child_sid,)).fetchone())
+    except sqlite3.OperationalError as exc:
+        if _no_table(exc):
+            return None
+        raise
+
+
+def all_links(conn):
+    """{child_sid: link} for every link."""
+    try:
+        return {r["child_sid"]: dict(r) for r in conn.execute("SELECT * FROM links")}
+    except sqlite3.OperationalError as exc:
+        if _no_table(exc):
+            return {}
+        raise
+
+
+def children(conn, parent_sid):
+    """The parent's links, newest first, each with its child's sessions row under "row" (None
+    before the child's first hook)."""
+    try:
+        links = [dict(r) for r in conn.execute("SELECT * FROM links WHERE parent_sid=? "
+                                               "ORDER BY created_at DESC", (parent_sid,))]
+    except sqlite3.OperationalError as exc:
+        if _no_table(exc):
+            return []
+        raise
+    for link in links:
+        link["row"] = get(conn, link["child_sid"])
+    return links
+
+
+def chain(conn, sid, cap=CHAIN_MAX):
+    """[parent, grandparent, ...] session ids above `sid`, at most `cap`, stopping at a loop."""
+    out, seen = [], {sid}
+    while len(out) < cap:
+        link = get_link(conn, sid)
+        if not link or link["parent_sid"] in seen:
+            break
+        sid = link["parent_sid"]
+        seen.add(sid)
+        out.append(sid)
+    return out

@@ -107,6 +107,20 @@ class Line(unittest.TestCase):
     def test_no_prompt(self):
         self.assertEqual(T.new_line("/r", "x y", None), "cd /r && claude -n 'x y'")
 
+    def test_typed_line_with_a_session_id_and_a_tag(self):
+        d = tempfile.mkdtemp(prefix="ccs-new-")
+        self.addCleanup(subprocess.run, ["rm", "-rf", d])
+        pf = os.path.join(d, "brief.txt")
+        with open(pf, "w") as fh:
+            fh.write(PROMPT + "\n")
+        sid = "c0ffee00-1111-4222-8333-444444444444"
+        line = T.new_line(d, "Bench run +aaaa1111", pf, sid)
+        self.assertIn("claude -n 'Bench run +aaaa1111' --session-id %s \"$(cat " % sid, line)
+        script = 'claude() { for a in "$@"; do printf "%%s\\0" "$a"; done; }; %s' % line
+        out = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, timeout=10).stdout
+        self.assertEqual(out.split("\0")[:5], ["-n", "Bench run +aaaa1111", "--session-id", sid, PROMPT])
+        self.assertEqual(T.new_line("/r", "x y", None, None), T.new_line("/r", "x y", None))
+
     def test_repo_root_is_the_main_checkout(self):
         ok = lambda out: (lambda *a, **k: subprocess.CompletedProcess(a, 0, out, ""))
         self.assertEqual(T.repo_root("/r/.claude/worktrees/w", run=ok("/r/.git\n")), "/r")
@@ -257,6 +271,7 @@ class PromptsAndWait(TempEnv):
     def _run_new(self, app, argv, env):
         out, err = io.StringIO(), io.StringIO()
         a = T.build_parser().parse_args(["new"] + argv)
+        env = dict({"CLAUDE_CODE_SESSION_ID": ""}, **env)
         with mock.patch.object(T, "iterm_running", return_value=True), \
                 mock.patch.object(T, "with_app", lambda cfg, fn: arun(fn(app))), \
                 mock.patch.dict(os.environ, env), \
@@ -284,6 +299,18 @@ class PromptsAndWait(TempEnv):
                         or sent[0].startswith("cd %s && claude -n 'Stripe tax' \"$(cat " % repo), sent[0])
         self.assertEqual(len(front.tabs), 1)
         self.assertEqual(mine.selected.tab_id, "t-ME")
+
+    def test_cmd_new_without_a_parent_types_todays_line(self):
+        pf = os.path.join(self.tmp, "brief.txt")
+        with open(pf, "w") as fh:
+            fh.write(PROMPT)
+        mine = FakeWindow(["ME"])
+        self._row("sid-new", "ttys200", time.time() + 1)
+        rc, out, _ = self._run_new(FakeApp([mine]), ["Stripe tax", "--prompt-file", pf, "--cwd", self.tmp], {})
+        self.assertEqual(rc, 0)
+        self.assertEqual(mine.tabs[-1].sessions[0].sent, [T.new_line(T.repo_root(self.tmp), "Stripe tax", pf) + "\r"])
+        self.assertEqual(out, 'started sid-new "Stripe tax" in ttys200 (%s)\n' % T.repo_root(self.tmp))
+        self.assertEqual(ledger.all_links(self.conn), {})
 
     def test_cmd_new_refuses_before_opening_a_tab_and_reports_no_start(self):
         mine = FakeWindow(["ME"])

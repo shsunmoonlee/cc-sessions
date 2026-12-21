@@ -112,6 +112,54 @@ class Resolve(Base):
         self.assertEqual(peer.find(self.conn, "Stripe tax", self.sessions, reg_fn=self.reg)[0], peer.UNKNOWN)
 
 
+class BaseName(Base):
+    """A child's name carries its parent tag (^id/+id): a name or title given without it, or with
+    another, still finds it, after every exact pass."""
+    KID = "bbbb2222-1111-4222-8333-444444444444"
+    KID2 = "cccc3333-1111-4222-8333-444444444444"
+
+    def setUp(self):
+        super().setUp()
+        self.insert(session_id=self.KID, title="Bench run ^aaaa1111", state="idle")
+        self.entry(40, self.KID, "Bench run ^aaaa1111")
+
+    def test_one_match_resolves(self):
+        reg = self.reg()
+        self.assertEqual(peer.resolve(self.conn, "bench run", reg), ([self.KID], "name without its tag"))
+        self.assertEqual(peer.resolve(self.conn, "bench run ^AAAA1111", reg), ([self.KID], "live name"))
+        self.assertEqual(peer.resolve(self.conn, "Bench run ^aaaa1111", reg), ([self.KID], "live name"))
+        code, name = peer.find(self.conn, "Bench run", self.sessions, reg_fn=self.reg)[:2]
+        self.assertEqual((code, name), (peer.FOUND, "Bench run ^aaaa1111"))
+
+    def test_a_tagged_target_takes_the_same_tag_or_none(self):
+        self.assertEqual(peer.resolve(self.conn, "Bench run +deadbeef", self.reg()), ([], None))
+        self.assertEqual(peer.resolve(self.conn, "Bench run ^deadbeef", self.reg()), ([], None))
+        sid = "eeee5555-1111-4222-8333-444444444444"
+        self.insert(session_id=sid, title="Renamed child", state="hibernated")
+        self.assertEqual(peer.resolve(self.conn, "Renamed child ^deadbeef", self.reg()), ([sid], "name without its tag"))
+
+    def test_a_hibernated_title_matches_too(self):
+        sid = "aaaaaaaa-1111-4222-8333-444444444444"
+        self.insert(session_id=sid, title="Slice two +aaaa1111", state="hibernated")
+        self.assertEqual(peer.resolve(self.conn, "Slice two", self.reg()), ([sid], "name without its tag"))
+
+    def test_several_matches_are_candidates(self):
+        self.insert(session_id=self.KID2, title="Bench run +0123abcd", state="idle")
+        self.entry(41, self.KID2, "Bench run +0123abcd")
+        sids, how = peer.resolve(self.conn, "Bench run", self.reg())
+        self.assertEqual((sorted(sids), how), (sorted([self.KID, self.KID2]), "name without its tag"))
+        code, name, msg = peer.find(self.conn, "Bench run", self.sessions, reg_fn=self.reg)[:3]
+        self.assertEqual((code, name), (peer.AMBIGUOUS, None))
+        self.assertIn("bbbb2222", msg)
+        self.assertIn("cccc3333", msg)
+
+    def test_exact_passes_come_first(self):
+        sid = "bbbbbbbb-1111-4222-8333-444444444444"
+        self.insert(session_id=sid, title="Bench run", state="hibernated")
+        self.assertEqual(peer.resolve(self.conn, "Bench run", self.reg()), ([sid], "title"))
+        self.assertEqual(peer.resolve(self.conn, "^aaaa1111", self.reg()), ([], None))
+
+
 class Find(Base):
     def setUp(self):
         super().setUp()
@@ -410,6 +458,7 @@ class SpawnTitle(TempEnv):
                 mock.patch.object(T, "new_in_app", made), \
                 mock.patch.object(T, "with_app", lambda cfg, fn: arun(fn(None))), \
                 mock.patch.object(T, "NEW_WAIT_S", 0), \
+                mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}), \
                 mock.patch("sys.stdout"):
             self.assertEqual(T.cmd_new(self.cfg, self.conn, a), 0)
         self.assertEqual(ledger.get(self.conn, "new-sid")["title"], "Stripe tax")

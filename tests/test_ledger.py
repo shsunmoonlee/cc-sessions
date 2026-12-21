@@ -18,6 +18,31 @@ class LedgerTransitions(TempEnv):
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
 
+    def test_links_table_is_additive(self):
+        names = [r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        self.assertIn("links", names)
+        self.conn.execute("DROP TABLE links")
+        self.conn.close()
+        self.conn = ledger.connect(self.db)
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertIsNone(ledger.get_link(self.conn, "c"))
+        ro = ledger.connect(self.db, readonly=True)
+        self.addCleanup(ro.close)
+        self.assertEqual(ledger.children(ro, "p"), [])
+        ledger.ensure_family(self.conn)
+        ledger.add_link(self.conn, "c", "p", "independent")
+        self.assertEqual([k["child_sid"] for k in ledger.children(ro, "p")], ["c"])
+
+    def test_session_title_is_stored(self):
+        r = self.ev("UserPromptSubmit", session_title="Renamed by hand")
+        self.assertEqual(r["title"], "Renamed by hand")
+        r = self.ev("Stop", session_title="")
+        self.assertEqual(r["title"], "Renamed by hand")
+        r = self.ev("Stop")
+        self.assertEqual(r["title"], "Renamed by hand")
+        r = self.ev("SessionStart", source="resume", session_title=" Again ^aaaa1111 ")
+        self.assertEqual(r["title"], "Again ^aaaa1111")
+
     def test_unknown_session_creates_row_on_any_event(self):
         r = self.ev("Stop", sid="new1")
         self.assertEqual(r["state"], "idle")

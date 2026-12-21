@@ -105,6 +105,52 @@ class HookCli(TempEnv):
         finally:
             cli._restore_sigterm(prev)
 
+    KID = "bbbb2222-1111-4222-8333-444444444444"
+    PARENT = "aaaa1111-1111-4222-8333-444444444444"
+
+    def family_hook(self, sid=None, raw=None):
+        r = self.run_bin("family-hook", stdin=raw if raw is not None else json.dumps(
+            {"session_id": sid, "hook_event_name": "SessionStart", "source": "compact"}).encode())
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stderr, b"")
+        return r.stdout
+
+    def test_family_hook_child_context(self):
+        ledger.add_link(self.conn, self.KID, self.PARENT, "dependent", "slice one", "Parent")
+        d = json.loads(self.family_hook(self.KID))
+        ctx = d["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(d["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn('Started by session aaaa1111 "Parent"', ctx)
+        self.assertIn("Relation: dependent.", ctx)
+
+    def test_family_hook_never_fails(self):
+        for junk in (b"", b"not json", b"[1,2]", b'{"no_sid": 1}', b"\xff\xfe"):
+            self.assertEqual(self.family_hook(raw=junk), b"", junk)
+        self.assertEqual(self.family_hook("aaaaaaaa-1111-4222-8333-444444444444"), b"")
+        ledger.add_link(self.conn, self.KID, self.PARENT, "independent")
+        self.conn.execute("DROP TABLE links")
+        self.assertEqual(self.family_hook(self.KID), b"")
+        os.environ["CC_SESSIONS_DB"] = os.path.join(self.tmp, "missing", "x.db")
+        self.assertEqual(self.family_hook(self.KID), b"")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "missing")))
+
+    def test_family_hook_on_a_read_only_ledger(self):
+        ledger.add_link(self.conn, self.KID, self.PARENT, "independent")
+        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.conn.close()
+        d = os.path.dirname(self.db)
+        os.chmod(self.db, stat.S_IRUSR)
+        os.chmod(d, stat.S_IRUSR | stat.S_IXUSR)
+        self.addCleanup(os.chmod, self.db, stat.S_IRUSR | stat.S_IWUSR)
+        self.addCleanup(os.chmod, d, stat.S_IRWXU)
+        out = self.family_hook(self.KID)
+        if out:
+            self.assertIn("aaaa1111", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+
+    def test_family_hook_wiring_survives_an_old_lib(self):
+        r = self.run_bin("family-hook", stdin=b"{}")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+
     def test_marker_rejects_unsafe_sid(self):
         self.assertIsNone(cli.marker_path(self.cfg, "../../etc"))
         self.assertIsNotNone(cli.marker_path(self.cfg, "0f3a-9b"))
@@ -163,3 +209,102 @@ class HookCli(TempEnv):
         removed, _ = cli.reap(self.cfg, dry_run=True, cmd_table={}, cwds={}, alive=lambda p: False)
         self.assertEqual(removed, ["222.sock"])
         self.assertTrue(os.path.exists(os.path.join(sd, "222.sock")))
+
+
+class PromptTitleHeal(TempEnv):
+    """D3: UserPromptSubmit returns sessionTitle for a linked child whose session_title lost its tag."""
+    KID = "bbbb2222-1111-4222-8333-444444444444"
+    PARENT = "aaaa1111-1111-4222-8333-444444444444"
+
+    def setUp(self):
+        super().setUp()
+        ledger.add_link(self.conn, self.KID, self.PARENT, "independent")
+
+    def prompt(self, title=None, sid=None, **kw):
+        out = io.StringIO()
+        kw["session_id"] = sid or self.KID
+        if title is not None:
+            kw["session_title"] = title
+        self.assertEqual(cli.hook_main("UserPromptSubmit", payload(**kw), lambda: dict(PROC), out=out), 0)
+        return out.getvalue()
+
+    def emitted(self, text):
+        self.assertEqual(text.count("\n"), 1, text)
+        d = json.loads(text)
+        self.assertEqual(list(d), ["hookSpecificOutput"])
+        self.assertEqual(d["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
+        return d["hookSpecificOutput"]["sessionTitle"]
+
+    def streak(self):
+        return ledger.get_link(self.conn, self.KID)["heal_streak"]
+
+    def test_emits_when_session_title_lacks_the_tag(self):
+        self.assertEqual(self.emitted(self.prompt("Something else")), "Something else ^aaaa1111")
+        self.assertEqual(ledger.get(self.conn, self.KID)["title"], "Something else")
+
+    def test_fixed_point_and_converged_turns_are_silent(self):
+        want = self.emitted(self.prompt("Something else"))
+        for _ in range(3):
+            self.assertEqual(self.prompt(want), "")
+        self.assertEqual(self.streak(), 0)
+
+    def test_canonical_session_title_is_silent_whatever_else_says(self):
+        self.conn.execute("UPDATE sessions SET title='Old name' WHERE session_id=?", (self.KID,))
+        sessions = self.cfg.path("claude_sessions")
+        os.makedirs(sessions, exist_ok=True)
+        with open(os.path.join(sessions, "%d.json" % PROC["pid"]), "w") as fh:
+            json.dump({"pid": PROC["pid"], "sessionId": self.KID, "name": "Old name"}, fh)
+        self.assertEqual(self.prompt("New ^aaaa1111"), "")
+
+    def test_streak_caps_and_a_converged_turn_resets_it(self):
+        for _ in range(3):
+            self.assertEqual(self.emitted(self.prompt("Stuck")), "Stuck ^aaaa1111")
+        self.assertEqual(self.streak(), 3)
+        self.assertEqual(self.prompt("Stuck"), "")
+        self.assertEqual(self.prompt("Stuck"), "")
+        self.assertEqual(self.prompt("Stuck ^aaaa1111"), "")
+        self.assertEqual(self.streak(), 0)
+        # a /rename after a converged turn heals again (probe 2)
+        self.assertEqual(self.emitted(self.prompt("Stuck")), "Stuck ^aaaa1111")
+        self.assertEqual(self.streak(), 1)
+
+    def test_suffixes_get_the_tag_once(self):
+        self.assertEqual(self.emitted(self.prompt("Bench ^aaaa1111 (Branch)")), "Bench (Branch) ^aaaa1111")
+        self.assertEqual(self.emitted(self.prompt("Bench · 11-14 17:06")), "Bench · 11-14 17:06 ^aaaa1111")
+        self.assertEqual(self.emitted(self.prompt("Bench +aaaa1111")), "Bench ^aaaa1111")
+
+    def test_control_characters_and_length(self):
+        self.assertEqual(self.emitted(self.prompt("a\x1b]0;b\x07c")), "a]0;bc ^aaaa1111")
+        got = self.emitted(self.prompt("z" * 250))
+        self.assertEqual(len(got), 100)
+        self.assertTrue(got.endswith("z ^aaaa1111"))
+
+    def test_unlinked_and_missing_table_are_silent(self):
+        other = "cccc3333-1111-4222-8333-444444444444"
+        self.assertEqual(self.prompt("Plain", sid=other), "")
+        self.assertEqual(ledger.get(self.conn, other)["state"], "busy")
+        self.conn.execute("DROP TABLE links")
+        self.assertEqual(self.prompt("Something"), "")
+        self.assertEqual(ledger.state_of(self.conn, self.KID), "busy")
+
+    def test_no_usable_session_title_is_silent(self):
+        self.conn.execute("INSERT INTO sessions(session_id, title, state) VALUES (?,?,?)",
+                          (self.KID, "From ledger", "idle"))
+        self.assertEqual(self.prompt(), "")
+        for bad in ("", "   ", "^aaaa1111", 5, None):
+            self.assertEqual(self.prompt(**{"session_title": bad}) if bad is not None else self.prompt(), "", bad)
+
+    def test_other_events_never_emit(self):
+        out = io.StringIO()
+        cli.hook_main("Stop", payload(session_id=self.KID, session_title="x"), lambda: dict(PROC), out=out)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_through_the_bin_stdout_is_one_json_line(self):
+        env = dict(os.environ, CC_SESSIONS_CONFIG=self.cfg_path, CC_SESSIONS_DB=self.db)
+        body = json.dumps({"session_id": self.KID, "session_title": "Renamed by hand", "cwd": "/w"}).encode()
+        r = subprocess.run([sys.executable, BIN, "hook", "UserPromptSubmit"], input=body,
+                           capture_output=True, env=env, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        self.assertEqual(json.loads(r.stdout), {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "sessionTitle": "Renamed by hand ^aaaa1111"}})
+        self.assertEqual(r.stdout.count(b"\n"), 1)

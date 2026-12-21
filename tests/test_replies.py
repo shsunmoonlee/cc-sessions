@@ -243,6 +243,19 @@ class Cmd(TempEnv):
         self.assertIn("ambiguous", err)
         self.assertIn('33333333 "Beta"', err)
 
+    def test_title_without_its_parent_tag(self):
+        self.insert(session_id="77777777-2222-3333-4444-555555555555", title="Gamma bench ^aaaa1111",
+                    transcript=self.path)
+        for target in ("gamma bench", "Gamma bench +deadbeef", "Gamma bench ^aaaa1111"):
+            rc, out, err = self.run_cmd(target, "--stdout")
+            self.assertEqual(rc, 0, (target, err))
+            self.assertTrue(out.startswith("# Gamma bench ^aaaa1111 (77777777)"), target)
+        self.insert(session_id="88888888-2222-3333-4444-555555555555", title="Gamma bench +0123abcd")
+        rc, _, err = self.run_cmd("gamma bench")
+        self.assertEqual(rc, 2)
+        self.assertIn("ambiguous", err)
+        self.assertEqual(self.run_cmd("^aaaa1111")[0], 2)
+
     def test_unknown_and_no_transcript(self):
         self.assertEqual(self.run_cmd("nope nope")[0], 2)
         self.assertEqual(self.run_cmd("deadbeef")[0], 2)
