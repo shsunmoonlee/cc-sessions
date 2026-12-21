@@ -127,6 +127,29 @@ class Policy(TempEnv):
                                                 self.cfg["helper_patterns"]), [])
         self.assertNotIn("caffeinate", self.cfg["helper_patterns"])
 
+    def test_git_fsmonitor_daemon_is_helper(self):
+        from ccsessions import procs
+        git = ("/opt/homebrew/bin/git -c protocol.ext.allow=never -c core.hooksPath=/dev/null "
+               "-c core.fsmonitor= fsmonitor--daemon run")
+        wrapper = ('/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; '
+                   "wait $watcher; kill $stopper sh " + git)
+        table = {10: (1, 100, "claude"),
+                 11: (10, 1, wrapper), 12: (11, 1, git), 13: (11, 1, wrapper),
+                 21: (10, 1, wrapper), 22: (21, 1, git)}
+        self.assertEqual(procs.working_children(10, table, self.cfg["helper_patterns"]), [])
+        table[30] = (10, 1, "/bin/zsh -c source /h/.claude/shell-snapshots/snapshot-zsh-1.sh "
+                            "&& git fsmonitor--daemon run")
+        table[31] = (30, 1, "git fsmonitor--daemon run")
+        self.assertEqual(procs.working_children(10, table, self.cfg["helper_patterns"]), ["shell task"])
+        table2 = {10: (1, 1, "claude"), 11: (10, 1, "/opt/homebrew/bin/git fetch origin")}
+        self.assertEqual(procs.working_children(10, table2, self.cfg["helper_patterns"]), ["git"])
+        self.assertEqual(procs.working_children(10, table, []), ["shell task"])
+        for work in ("rg fsmonitor--daemon run /x", "/usr/bin/rg -n fsmonitor--daemon run",
+                     "git fsmonitor--daemon start", "git fsmonitor--daemon run --detach",
+                     "/opt/homebrew/bin/git fsmonitor--daemon status"):
+            t = {10: (1, 1, "claude"), 11: (10, 1, work)}
+            self.assertEqual(len(procs.working_children(10, t, self.cfg["helper_patterns"])), 1, work)
+
     def test_R1_identity_checks_registry(self):
         chk = D.default_identity(self.cfg)
         self.assertEqual(chk({"session_id": "s1", "pid": 10, "pid_start": None}), "no recorded process start time")
