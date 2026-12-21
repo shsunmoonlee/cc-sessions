@@ -728,6 +728,7 @@ def build_parser():
     family.add_children_arguments(p)
     p = sub.add_parser("parent", help="the session that started this one, the relation and the chain")
     family.add_parent_arguments(p)
+    sub.add_parser("family", help="family adopt-fork <copy> <original>: hand a parent link to a fork copy")
     p = sub.add_parser("pending", help="background work a transcript still has in flight (JSON)")
     p.add_argument("transcript")
     p = sub.add_parser("holds", help="exit 0 if a session holds PATH, 1 if not, 2 if unknown")
@@ -776,7 +777,13 @@ def main(argv=None):
     if argv and argv[0] == "family-hook":
         from . import family
         return family.hook_main()
+    if argv and argv[0] == "family":
+        from . import family
+        return family.family_main(argv[1:])
     cfg = config.load()
+    if len(argv) > 1 and argv[0] == "children" and argv[1] in ("rename", "close"):
+        from . import family
+        return family.action_main(cfg, argv[1], argv[2:])
     if argv and argv[0] == "daemon":
         return cmd_daemon(cfg, argv[1:])
     a = build_parser().parse_args(argv)

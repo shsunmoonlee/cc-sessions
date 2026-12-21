@@ -1484,6 +1484,23 @@ class CloseIdle(ToolEnv):
         self.assertEqual(self.run_close(dry_run=True), 1)
         self.assertEqual(self.lines[0], "  old work ^aaaa1111")
 
+    def test_only_names_why_a_listed_session_is_kept(self):
+        self.row(title="old work")
+        self.win.selected = self.win.tabs[1]
+        n = arun(T.close_idle(self.cfg, self.conn, self.app, 0, False, self.lines.append, only={"h"}))
+        self.assertEqual(n, 0)
+        self.assertEqual(self.lines, ["  kept old work: current tab", "closed 0 tabs"])
+        self.lines = []
+        self.assertEqual(self.run_close(days=0), 0)
+        self.assertEqual(self.lines, ["closed 0 tabs"])
+
+    def test_only_says_when_a_listed_session_has_no_open_tab(self):
+        self.row(title="old work")
+        missing = "abcd0000-1111-4222-8333-444444444444"
+        n = arun(T.close_idle(self.cfg, self.conn, self.app, 0, False, self.lines.append, only={"h", missing}))
+        self.assertEqual(n, 1)
+        self.assertEqual(self.lines, ["  no open tab for %s" % missing, "closed 1 tabs"])
+
     def test_dry_run_prints_titles_and_closes_nothing(self):
         self.row(title="old work")
         self.assertEqual(self.run_close(dry_run=True), 1)

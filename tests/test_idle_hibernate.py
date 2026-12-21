@@ -508,3 +508,62 @@ class StatusHeader(TempEnv):
 if __name__ == "__main__":
     import unittest
     unittest.main()
+
+
+class HibernateRequestReason(IdleBase):
+    """children close shows why the daemon kept a session: the hibernate request's result."""
+
+    def daemon_with_memory(self):
+        d = self.daemon(["ttys001"])
+
+        async def off(fn, *a):
+            return 50 if fn is procs.free_pct else fn(*a)
+        d.off = off
+        return d
+
+    def test_a_kept_session_names_the_guard(self):
+        self.add("r", "ttys001", state="busy")
+        d = self.daemon_with_memory()
+        self.assertEqual(arun(d.do_request({"kind": "hibernate", "session_id": "r"})), "kept: state=busy")
+        self.assertEqual(d.kept_why, {})
+        self.assertEqual(self.evicted, [])
+
+    def test_an_evicted_session_reports_the_outcome(self):
+        self.add("r", "ttys001")
+        d = self.daemon_with_memory()
+        self.assertEqual(arun(d.do_request({"kind": "hibernate", "session_id": "r"})), "term")
+        self.assertEqual(self.sids(), ["r"])
+
+
+class CancelledRequests(IdleBase):
+    """A request `children close` cancelled after its wait never runs, and a result never
+    overwrites a cancel."""
+
+    def test_a_request_cancelled_while_an_earlier_one_runs_is_skipped(self):
+        d = self.daemon(["ttys001"])
+        first = ledger.add_request(self.conn, "tab-sort", None)
+        second = ledger.add_request(self.conn, "hibernate", "r")
+        ran = []
+
+        async def do_request(req):
+            ran.append(req["id"])
+            if req["id"] == first:
+                ledger.cancel_request(self.conn, second)
+            return "done"
+        d.do_request = do_request
+        arun(d.handle_requests())
+        self.assertEqual(ran, [first])
+        self.assertEqual(self.conn.execute("SELECT result FROM requests WHERE id=?", (second,)).fetchone()[0],
+                         "cancelled: no answer")
+
+    def test_a_cancel_during_the_run_is_not_overwritten(self):
+        d = self.daemon(["ttys001"])
+        rid = ledger.add_request(self.conn, "hibernate", "r")
+
+        async def do_request(req):
+            ledger.cancel_request(self.conn, rid)
+            return "term"
+        d.do_request = do_request
+        arun(d.handle_requests())
+        self.assertEqual(self.conn.execute("SELECT result FROM requests WHERE id=?", (rid,)).fetchone()[0],
+                         "cancelled: no answer")

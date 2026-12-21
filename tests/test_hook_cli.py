@@ -307,3 +307,32 @@ class PromptTitleHeal(TempEnv):
         self.assertEqual(json.loads(r.stdout), {"hookSpecificOutput": {
             "hookEventName": "UserPromptSubmit", "sessionTitle": "Renamed by hand ^aaaa1111"}})
         self.assertEqual(r.stdout.count(b"\n"), 1)
+
+
+class ParentRename(TempEnv):
+    """`children rename` is applied by the child's next UserPromptSubmit, then cleared."""
+    KID = "bbbb2222-1111-4222-8333-444444444444"
+    PARENT = "aaaa1111-1111-4222-8333-444444444444"
+
+    def setUp(self):
+        super().setUp()
+        ledger.add_link(self.conn, self.KID, self.PARENT, "independent")
+        ledger.set_title_want(self.conn, self.KID, "Parent's pick")
+
+    def prompt(self, title):
+        out = io.StringIO()
+        cli.hook_main("UserPromptSubmit", payload(session_id=self.KID, session_title=title), lambda: dict(PROC),
+                      out=out)
+        return out.getvalue()
+
+    def test_emit_converge_then_a_hand_rename_heals(self):
+        self.assertEqual(json.loads(self.prompt("Spawn name ^aaaa1111"))["hookSpecificOutput"]["sessionTitle"],
+                         "Parent's pick ^aaaa1111")
+        self.assertEqual(self.prompt("Parent's pick ^aaaa1111"), "")
+        self.assertIsNone(ledger.get_link(self.conn, self.KID)["title_want"])
+        self.assertEqual(json.loads(self.prompt("By hand"))["hookSpecificOutput"]["sessionTitle"], "By hand ^aaaa1111")
+
+    def test_a_prompt_reopens_a_closed_child(self):
+        ledger.set_closed(self.conn, self.KID, "tab closed")
+        self.prompt("Parent's pick ^aaaa1111")
+        self.assertIsNone(ledger.get_link(self.conn, self.KID)["closed_at"])

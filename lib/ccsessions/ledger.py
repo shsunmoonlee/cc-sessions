@@ -35,10 +35,20 @@ SESSIONS_INDEX = "CREATE INDEX IF NOT EXISTS sessions_pid ON sessions(pid, pid_s
 LINKS_TABLE = """CREATE TABLE IF NOT EXISTS links(child_sid TEXT PRIMARY KEY, parent_sid TEXT NOT NULL,
   relation TEXT NOT NULL, reason TEXT, created_at REAL, parent_title TEXT, title_want TEXT,
   closed_at REAL, closed_how TEXT, name TEXT, heal_streak INTEGER DEFAULT 0, heal_input TEXT,
-  heal_total INTEGER DEFAULT 0)"""
-# columns added after the table first shipped: ensure_family adds each one a ledger lacks
-LINKS_ADDED = (("heal_input", "TEXT"), ("heal_total", "INTEGER DEFAULT 0"))
+  heal_total INTEGER DEFAULT 0, parent_tag TEXT, want_emits INTEGER DEFAULT 0)"""
+# columns added after the table first shipped: ensure_family adds each one a ledger lacks.
+# parent_tag: the 8-char id the child's name tag carries, kept when its parent's id changes
+# (a /clear in the parent); NULL means parent_sid[:8].
+# want_emits: sessionTitle lines sent for the current title_want (a want that never lands expires)
+LINKS_ADDED = (("heal_input", "TEXT"), ("heal_total", "INTEGER DEFAULT 0"), ("parent_tag", "TEXT"),
+               ("want_emits", "INTEGER DEFAULT 0"))
 LINKS_INDEX = "CREATE INDEX IF NOT EXISTS links_parent ON links(parent_sid)"
+# what a child said to its parent through `cc-sessions peer --from --note` (DONE, BLOCKED,
+# UPDATE or NOTE); additive like links
+REPORTS_TABLE = """CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, ts REAL, child_sid TEXT,
+  parent_sid TEXT, kind TEXT, text TEXT)"""
+REPORTS_INDEX = "CREATE INDEX IF NOT EXISTS reports_child ON reports(child_sid, ts)"
+REPORT_DEDUPE_S = 300
 CHAIN_MAX = 4
 
 SCHEMA = SESSIONS_TABLE + ";\n" + SESSIONS_INDEX + """;
@@ -51,7 +61,7 @@ CREATE TABLE IF NOT EXISTS evictions(id INTEGER PRIMARY KEY, session_id TEXT, ts
 CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, ts REAL, kind TEXT,
   session_id TEXT, done_at REAL, result TEXT);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-""" + LINKS_TABLE + ";\n" + LINKS_INDEX + ";\n"
+""" + LINKS_TABLE + ";\n" + LINKS_INDEX + ";\n" + REPORTS_TABLE + ";\n" + REPORTS_INDEX + ";\n"
 
 # readers (state, holds, cc-resume) only read sessions columns that v2 already has: they
 # must keep answering on a ledger the running daemon has not migrated yet, or the
@@ -353,6 +363,8 @@ def apply_event(conn, event, payload, proc, now=None, projects=None):
                                  "end_reason='superseded' WHERE session_id=?",
                                  (SUPERSEDED, now, now, o[0]))
                     add_event(conn, o[0], "superseded", {"by": sid}, now)
+                    if src == "clear":
+                        carry_family(conn, o[0], sid, now)
         elif event == "UserPromptSubmit":
             _set_state(fields, row, BUSY, now)
         elif event == "Stop":
@@ -426,6 +438,8 @@ def apply_event(conn, event, payload, proc, now=None, projects=None):
             fields.pop("state_since", None)
         elif event == "SessionStart":
             fields["held_state"] = None
+        if event in ("SessionStart", "UserPromptSubmit"):
+            reopen_link(conn, sid)
         cols = sorted(fields)
         conn.execute("UPDATE sessions SET %s WHERE session_id=?" % ", ".join("%s=?" % c for c in cols),
                      [fields[c] for c in cols] + [sid])
@@ -806,6 +820,8 @@ def ensure_family(conn):
     columns a table made by older code lacks. Idempotent; a concurrent add is harmless."""
     conn.execute(LINKS_TABLE)
     conn.execute(LINKS_INDEX)
+    conn.execute(REPORTS_TABLE)
+    conn.execute(REPORTS_INDEX)
     have = {r[1] for r in conn.execute("PRAGMA table_info(links)")}
     for col, kind in LINKS_ADDED:
         if col not in have:
@@ -897,3 +913,140 @@ def chain(conn, sid, cap=CHAIN_MAX):
         seen.add(sid)
         out.append(sid)
     return out
+
+
+def _has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def move_family(conn, old, new, child=True, parent=True):
+    """Inside the caller's transaction: `old`'s link as a child becomes `new`'s (unless `new`
+    already has one), and `old`'s children are re-pointed to `new`, each keeping the tag it
+    was named with (parent_tag). Reports follow both ways. -> (child link moved, children
+    re-pointed). A ledger without the links table has nothing to move."""
+    if not old or not new or old == new or not _has_table(conn, "links"):
+        return False, 0
+    ensure_family(conn)
+    moved, kids = False, 0
+    if child and conn.execute("SELECT 1 FROM links WHERE child_sid=?", (new,)).fetchone() is None:
+        moved = conn.execute("UPDATE links SET child_sid=? WHERE child_sid=?", (new, old)).rowcount == 1
+        if moved:
+            conn.execute("UPDATE reports SET child_sid=? WHERE child_sid=?", (new, old))
+    if parent:
+        kids = conn.execute("UPDATE links SET parent_tag=COALESCE(parent_tag, lower(substr(parent_sid, 1, 8))), "
+                            "parent_sid=? WHERE parent_sid=?", (new, old)).rowcount
+        if kids:
+            conn.execute("UPDATE reports SET parent_sid=? WHERE parent_sid=?", (new, old))
+    return moved, kids
+
+
+def carry_family(conn, old, new, now=None):
+    """SessionStart(clear) superseded `old` by `new` in one process (/clear, /new): the links
+    and reports move with it, in the same transaction. A failure is undone alone (a savepoint)
+    and leaves a `carry_failed` event on `new`, so it never costs the hook its event."""
+    conn.execute("SAVEPOINT carry_family")
+    try:
+        move_family(conn, old, new)
+    except sqlite3.Error as exc:
+        conn.execute("ROLLBACK TO carry_family")
+        try:
+            add_event(conn, new, "carry_failed", {"from": old, "error": str(exc)[:200]},
+                      time.time() if now is None else now)
+        except sqlite3.Error:
+            pass
+    conn.execute("RELEASE carry_family")
+
+
+def reopen_link(conn, sid):
+    """A closed child that starts or takes a prompt again is no longer closed."""
+    try:
+        conn.execute("UPDATE links SET closed_at=NULL, closed_how=NULL WHERE child_sid=? AND "
+                     "closed_at IS NOT NULL", (sid,))
+    except sqlite3.OperationalError:
+        pass
+
+
+def set_title_want(conn, child_sid, title):
+    ensure_family(conn)
+    with tx(conn):
+        return conn.execute("UPDATE links SET title_want=?, want_emits=0 WHERE child_sid=?",
+                            (title, child_sid)).rowcount
+
+
+def count_want_emit(conn, child_sid):
+    with tx(conn):
+        conn.execute("UPDATE links SET want_emits=COALESCE(want_emits, 0)+1 WHERE child_sid=?", (child_sid,))
+
+
+def cancel_request(conn, rid, why="cancelled: no answer", now=None):
+    """Close a request nobody answered. -> None when this cancelled it, else the result the
+    daemon wrote first (it finished in the meantime)."""
+    now = time.time() if now is None else now
+    with tx(conn):
+        if conn.execute("UPDATE requests SET done_at=?, result=? WHERE id=? AND done_at IS NULL",
+                        (now, why, rid)).rowcount:
+            return None
+        r = conn.execute("SELECT result FROM requests WHERE id=?", (rid,)).fetchone()
+        return (r[0] or "") if r else ""
+
+
+def set_closed(conn, child_sid, how, now=None):
+    now = time.time() if now is None else now
+    ensure_family(conn)
+    with tx(conn):
+        return conn.execute("UPDATE links SET closed_at=?, closed_how=? WHERE child_sid=?",
+                            (now, how, child_sid)).rowcount
+
+
+def add_report(conn, child_sid, parent_sid, kind, text, now=None, dedupe_s=REPORT_DEDUPE_S):
+    """-> the new row id, None when the same child sent the same kind and text within
+    `dedupe_s` (the SendMessage hook's deny-and-resend calls peer twice for one message)."""
+    now = time.time() if now is None else now
+    ensure_family(conn)
+    with tx(conn):
+        if conn.execute("SELECT 1 FROM reports WHERE child_sid=? AND kind=? AND text=? AND ts>=?",
+                        (child_sid, kind, text, now - dedupe_s)).fetchone():
+            return None
+        return conn.execute("INSERT INTO reports(ts, child_sid, parent_sid, kind, text) VALUES (?,?,?,?,?)",
+                            (now, child_sid, parent_sid, kind, text)).lastrowid
+
+
+def report_summary(conn, child_sid):
+    """-> (newest report as a dict or None, whether any DONE exists). Nothing without the table."""
+    try:
+        last = row_dict(conn.execute("SELECT * FROM reports WHERE child_sid=? ORDER BY ts DESC, id DESC "
+                                     "LIMIT 1", (child_sid,)).fetchone())
+        done = conn.execute("SELECT 1 FROM reports WHERE child_sid=? AND kind='DONE' LIMIT 1",
+                            (child_sid,)).fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        if _no_table(exc):
+            return None, False
+        raise
+    return last, done
+
+
+def successor(conn, sid, cap=CHAIN_MAX * 4):
+    """The live session a /clear (or /new) chain from `sid` leads to: each step is a
+    `superseded {"by"}` event whose successor started with SessionStart source clear in that
+    same write. `sid` itself when it was not superseded that way, and on a loop."""
+    cur, seen = sid, {sid}
+    while len(seen) <= cap:
+        row = get(conn, cur)
+        if not row or row.get("state") != SUPERSEDED:
+            return cur
+        r = conn.execute("SELECT ts, detail FROM events WHERE session_id=? AND event='superseded' "
+                         "ORDER BY id DESC LIMIT 1", (cur,)).fetchone()
+        try:
+            nxt = json.loads(r["detail"] or "{}").get("by") if r else None
+        except ValueError:
+            nxt = None
+        if not isinstance(nxt, str) or not nxt:
+            return cur
+        if nxt in seen:
+            return sid
+        if conn.execute("SELECT 1 FROM events WHERE session_id=? AND event='SessionStart' AND ts=? AND "
+                        "detail LIKE '%\"source\":\"clear\"%'", (nxt, r["ts"])).fetchone() is None:
+            return cur
+        seen.add(nxt)
+        cur = nxt
+    return cur
