@@ -483,11 +483,25 @@ def is_hook_runner(cmd):
     return cmd.startswith("/bin/sh -c export PATH=") and "CLAUDE_PLUGIN_ROOT" in cmd
 
 
+CC_SUBPROCESS_WRAPPER = '/bin/sh -c exec 3<&0; "$@" &'
+
+
+def is_git_fsmonitor(cmd):
+    """Git's file-watch cache that Claude Code (2.1.345+) keeps per repo: `git ...
+    fsmonitor--daemon run`, or Claude Code's `/bin/sh -c exec 3<&0; "$@" & ...` wrapper around
+    it (its command line ends the same way). Restarted on demand, so never work. Code, not a
+    helper_patterns default, so a user config with its own list cannot drop it."""
+    c = (cmd or "").rstrip()
+    if not c.endswith(" fsmonitor--daemon run"):
+        return False
+    return os.path.basename((c.split() or [""])[0]) == "git" or c.startswith(CC_SUBPROCESS_WRAPPER)
+
+
 def working_children(pid, table, helper_patterns):
     """Descendants of pid that count as work. A Bash-tool/Monitor shell (its command
     sources a shell snapshot) is always work, whatever helper_patterns say. A helper (MCP
-    server, launcher, hook runner) and its whole subtree are ignored; anything else
-    (caffeinate, a dev server) is work."""
+    server, launcher, hook runner, git fsmonitor daemon) and its whole subtree are ignored;
+    anything else (caffeinate, a dev server) is work."""
     kids = {}
     for cpid, ent in table.items():
         kids.setdefault(ent[0], []).append(cpid)
@@ -502,7 +516,7 @@ def working_children(pid, table, helper_patterns):
             out.append("shell task")
             stack.extend(kids.get(c, []))
             continue
-        if is_hook_runner(cmd) or any(h in cmd for h in helper_patterns):
+        if is_hook_runner(cmd) or is_git_fsmonitor(cmd) or any(h in cmd for h in helper_patterns):
             continue
         first = (cmd.split() or ["?"])[0]
         if "shell-snapshots" in cmd or os.path.basename(first).lstrip("-") in ("zsh", "bash", "sh", "fish"):
