@@ -24,7 +24,7 @@ DEFAULTS = {
     "cooldown_min": 45,
     # `children close`: a parent closing its idle child skips the recency guards, but not a
     # focus newer than this
-    "close_focus_min": 2,
+    "close_focus_min": 10,
     "max_evictions_per_day": 3,
     # most evictions one memory-pressure pass makes before the tick ends (0 = no cap)
     "max_evictions_per_pass": 10,

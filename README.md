@@ -136,6 +136,7 @@ cc-sessions status [--json]          sessions, idle ages, memory, top apps by RS
 cc-sessions state <sid>              the state word (exit 1 + "unknown" if not in the ledger)
 cc-sessions hibernate <sid>|--all-idle   ask the daemon (explicit: skips pressure + idle time only)
 cc-sessions wake <sid>|--all         resume in the original tab, or a new tab if it is gone
+cc-sessions restart <sid> [--wait SECONDS] [--json]   end an idle session's claude, resume it fresh in its tab
 cc-sessions pending <transcript>     {"pending": [...], "last_text": "..."}; unreadable = pending
 cc-sessions children [<parent id|title>] [--all] [--json]   sessions this one started (default: $CLAUDE_CODE_SESSION_ID)
 cc-sessions children rename <child> "<title>"   parent only: a new title, applied at the child's next turn
@@ -315,7 +316,7 @@ SendMessage, applies it at once.
 daemon's guarded `close` request and waits up to 20 s for its result. A `close` request keeps every
 work guard of an explicit hibernate (busy, waiting, subagents, background work, working children,
 the visible tab) but skips the recency ones (recent file activity, the resume cooldown, the daily
-cap) and keeps a focus only for `close_focus_min` (2), so a parent can close a child right after
+cap) and keeps a focus only for `close_focus_min` (10: a close loses an unsent draft in the tab), so a parent can close a child right after
 its DONE. When the daemon keeps the session, nothing is closed and its reason is printed (the request's `kept: <reason>`, or for an
 older daemon the matching log line), exit 1. With no answer the request is cancelled (the daemon
 skips a cancelled request and never overwrites a cancel); if the daemon finished it first, its
@@ -348,6 +349,23 @@ and always exits 0. `family-hook` is unchanged.
 The tables are additive: the schema version is unchanged and code without them ignores them. A
 column added later (`heal_input`, `heal_total`, `parent_tag`) is added to an existing table the
 first time it is needed, and a ledger without the `reports` table reads as having no reports.
+
+### restart
+
+`cc-sessions restart <8-char or full id> [--wait 30] [--json]` gives an idle session a fresh claude
+process in the same tab, for a fix only a new process picks up (after an account switch and a
+Chrome reconnect, a resumed process pairs with the connected Claude in Chrome by itself). It
+queues a `restart` request: the daemon hibernates the session under the same guards as `children
+close` (every work guard and the visible tab keep it; the recency guards do not, and a focus
+keeps it only for `close_focus_min`), but no parent link is needed, and logs the eviction with
+reason `restart`. In this mode, and in `close`, when Claude Code's status file says idle, the
+`caffeinate -i -t <seconds>` that Claude Code itself starts on each turn (a direct child that
+lingers up to five minutes) is not work; any other caffeinate still is. Then it resumes the session in
+its tab in the background, without selecting it. A hibernated session is only woken. It prints one
+line and exits 0 on `restarted` or `woke`; on `kept: <reason>`, `hibernated; wake: <why>` or any
+other result it exits 1. It refuses its own session (`$CLAUDE_CODE_SESSION_ID`). With no answer
+within `--wait` the request is cancelled; the daemon expires a request older than 60 s or than its
+own start. `--json` prints `{"session_id", "result"}`.
 
 ### restore
 
@@ -425,7 +443,7 @@ path, `CC_SESSIONS_DB` the ledger, `CC_SESSIONS_LOG` the log). A config file tha
 | `idle_hibernate_min` | 0 (off) | hibernate any session idle this many minutes, regardless of memory |
 | `idle_hibernate_per_tick` | 3 | most idle-pass evictions per tick |
 | `cooldown_min` | 45 | no eviction this soon after a resume |
-| `close_focus_min` | 2 | `children close` keeps a child focused this recently (the other recency guards do not apply to a close) |
+| `close_focus_min` | 10 | `children close` and `restart` keep a session focused this recently (the other recency guards do not apply to them) |
 | `max_evictions_per_day` | 3 | per session |
 | `max_evictions_per_pass` | 10 | most evictions one memory-pressure pass makes; the next tick continues (0 = no cap) |
 | `term_grace_s` | 15 | SIGTERM to SIGKILL |
@@ -434,7 +452,7 @@ path, `CC_SESSIONS_DB` the ledger, `CC_SESSIONS_LOG` the log). A config file tha
 | `stale_busy_min` | 30 | busy this long + Esc-interrupted transcript = idle |
 | `helper_patterns` | `["mcp", "npm exec ", "/.bin/", "-mcp", "sourcekit-lsp", "typescript-language-server", "pyright-langserver", "gopls", "rust-analyzer", "clangd", "vscode-json-language-server"]` | child processes that are not work: MCP servers, their launchers and the language servers of the LSP tool, matched as substrings of the command line (hook runners always are not; a shell-snapshot shell always is) |
 | `cron_recurring_block_h` | 24 | hours a non-durable recurring cron job keeps its session |
-| `on_evict` | null | executable run after an eviction with `CC_SESSION_ID`, `CC_SESSION_CWD`, `CC_SESSION_TITLE`, `CC_EVICT_OUTCOME`; `CC_EVICT_OUTCOME` is `term`, `killed`, or for a replay `unknown`, `kill-failed` or `interrupted`. An eviction whose hook never ran (the daemon stopped anywhere between the signal and the hook) gets it on a later tick once the session is settled as hibernated. A hook is started at most twice per eviction, across daemon restarts, so it must be safe to run twice |
+| `on_evict` | null | executable run after an eviction (not after a `restart`, whose session is back seconds later) with `CC_SESSION_ID`, `CC_SESSION_CWD`, `CC_SESSION_TITLE`, `CC_EVICT_OUTCOME`, `CC_EVICT_REASON` (`close`, or empty); `CC_EVICT_OUTCOME` is `term`, `killed`, or for a replay `unknown`, `kill-failed` or `interrupted`. An eviction whose hook never ran (the daemon stopped anywhere between the signal and the hook) gets it on a later tick once the session is settled as hibernated. A hook is started at most twice per eviction, across daemon restarts, so it must be safe to run twice |
 | `daemon_python` | `~/.claude/venvs/iterm2/bin/python` | python with `iterm2` |
 | `resume_command` | installed `cc-resume` | what gets typed into tabs |
 | `worktree_marker` | `/.claude/worktrees/` | worktree folder marker (cc-resume) |

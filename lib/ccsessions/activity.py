@@ -69,8 +69,8 @@ class Facts(object):
                 tr, self.now, float(self.cfg.get("cron_recurring_block_h", 24)) * 3600)
         return self._analysis[sid]
 
-    def children(self, row):
-        return procs.working_children(row["pid"], self.cmds, self.cfg["helper_patterns"])
+    def children(self, row, idle_turn=False):
+        return procs.working_children(row["pid"], self.cmds, self.cfg["helper_patterns"], idle_turn)
 
     def rss(self, rows):
         return {r["session_id"]: procs.tree_rss_mb(r["pid"], self.cmds) for r in rows if r.get("pid")}

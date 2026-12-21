@@ -408,6 +408,18 @@ class Fix10Tab(TempEnv):
     def test_tab_exception_still_runs_on_evict(self):
         self.assertEqual(self.go(Tabs(boom=True)), "term")
         self.assertEqual(len(self.hooks), 1)
+        self.assertEqual(self.hooks[0]["CC_EVICT_REASON"], "")
+
+    def test_a_restart_eviction_skips_on_evict_and_stamps_it_run(self):
+        dead = []
+        ev = D.Evictor(self.conn, self.cfg, Tabs(), kill=lambda p, s: dead.append(1),
+                       identity=lambda r: "gone" if dead else "alive", clock=self.clock,
+                       sleep=self.clock.sleep, on_evict=lambda exe, env: self.hooks.append(env),
+                       children=lambda r: [], child_probe=lambda p, s: "gone")
+        self.assertEqual(arun(ev.evict(self.row, 10, 1, reason="restart")), "term")
+        self.assertEqual(self.hooks, [])
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM evictions WHERE session_id='s1' AND hook_at IS NULL").fetchone()[0], 0)
 
     def test_tty_changed_or_visible_means_nothing_typed(self):
         t = Tabs(tty="ttys009")

@@ -194,10 +194,13 @@ def guard_reason(row, now, cfg, focus_state, pending_fn, children_fn, identity_f
     parent's `children close`) also skips the recency guards: the resume cooldown, the daily cap
     and, when Claude Code's own status is known (status_fn.known), file activity; it keeps a
     focus only for close_focus_min. Every work guard (state, subagents, background work, working
-    children) and the visible tab still keep it."""
+    children) and the visible tab still keep it. explicit="restart" (a `cc-sessions restart`)
+    is the same mode. In it, with the status known (and so idle: any other status kept the row
+    above), the children check uses children_fn.idle_turn when given, which ignores the timed
+    caffeinate Claude Code leaves after a turn."""
     sid = row["session_id"]
     idle_s_min = float(cfg["idle_min"]) * 60
-    closing = explicit == "close"
+    closing = explicit in ("close", "restart")
     if row.get("source") != "hook":
         return "source=%s" % row.get("source")
     if row.get("interactive") == 0:
@@ -220,7 +223,7 @@ def guard_reason(row, now, cfg, focus_state, pending_fn, children_fn, identity_f
     if tty in (focus_state.get("visible_ttys") or set()):
         return "visible tab"
     lf = row.get("last_focus_at")
-    focus_s = float(cfg.get("close_focus_min", 2)) * 60 if closing else idle_s_min
+    focus_s = float(cfg.get("close_focus_min", 10)) * 60 if closing else idle_s_min
     if lf and now - lf < focus_s:
         return "focused %dm ago" % _mins(now - lf)
     ra = row.get("resumed_at")
@@ -240,8 +243,8 @@ def guard_reason(row, now, cfg, focus_state, pending_fn, children_fn, identity_f
     if not row_transcript(row, cfg):
         return "no transcript"
     status_known = getattr(status_fn, "known", None)
-    skip_activity = closing and status_known is not None and status_known(row)
-    if activity_fn is not None and not skip_activity:
+    idle_known = closing and status_known is not None and status_known(row)
+    if activity_fn is not None and not idle_known:
         newest = activity_fn(row)
         if newest is None:
             return "activity unreadable"
@@ -250,7 +253,8 @@ def guard_reason(row, now, cfg, focus_state, pending_fn, children_fn, identity_f
     a = _as_analysis(pending_fn(row))
     if not a.get("has_user"):
         return "no user message"
-    return activity.background_reason(a, stale_busy) or activity.children_reason(children_fn(row))
+    kids_fn = (getattr(children_fn, "idle_turn", None) if idle_known else None) or children_fn
+    return activity.background_reason(a, stale_busy) or activity.children_reason(kids_fn(row))
 
 
 def order_key(row, rss):
@@ -440,6 +444,15 @@ def default_status(cfg):
     return check
 
 
+def default_children(facts):
+    """facts.children, with .idle_turn: the variant guard_reason uses in the close and restart
+    modes once Claude Code's status says idle."""
+    def check(row):
+        return facts.children(row)
+    check.idle_turn = lambda row: facts.children(row, idle_turn=True)
+    return check
+
+
 def default_identity(cfg):
     sessions_dir = cfg.path("claude_sessions")
 
@@ -502,7 +515,7 @@ def compute_policy(cfg, focus_state, rows, evictions_today, explicit=False, now=
     facts = Facts(cfg, now)
     rss = facts.rss(rows)
     cands, kept = choose_candidates(
-        rows, now, cfg, focus_state, rss, facts.analysis, facts.children,
+        rows, now, cfg, focus_state, rss, facts.analysis, default_children(facts),
         identity_fn=default_identity(cfg), activity_fn=default_activity(cfg),
         evictions_today=evictions_today, hook_failed=hook_failed_sids(cfg), explicit=explicit,
         status_fn=default_status(cfg))
@@ -707,7 +720,7 @@ class Evictor(object):
                 log.warning("evict %s: iTerm2 stopped answering while preparing the tab", sid[:8])
             except Exception:
                 log.exception("evict %s: preparing the tab failed", sid[:8])
-        self.run_on_evict(row, title, outcome, eid)
+        self.run_on_evict(row, title, outcome, eid, reason)
         if lost is not None:
             raise lost
         return outcome
@@ -884,10 +897,12 @@ class Evictor(object):
             return False
         return True
 
-    def run_on_evict(self, row, title, outcome, eid=None):
+    def run_on_evict(self, row, title, outcome, eid=None, reason=None):
         """Run the on_evict hook; the eviction row's hook_at is stamped once it has run (or
         when none is configured). An eviction cancelled before this point, or a daemon that
-        died while the hook ran, leaves hook_at empty: sweep_hooks replays it."""
+        died while the hook ran, leaves hook_at empty: sweep_hooks replays it. A `restart`
+        eviction skips the hook (the session is back seconds later, so a hook that parks or
+        reports the session would be wrong); CC_EVICT_REASON tells the hook why otherwise."""
         def done():
             self.hooks_running.discard(eid)
             try:
@@ -899,7 +914,7 @@ class Evictor(object):
                     self.unstamped.add(eid)
                 log.exception("on_evict: could not stamp eviction %s as run", eid)
         exe = self.cfg.path("on_evict") if self.cfg.get("on_evict") else None
-        if not exe:
+        if not exe or reason == "restart":
             done()
             return None
         try:
@@ -907,7 +922,7 @@ class Evictor(object):
         except Exception:
             log.exception("on_evict: could not count a start of eviction %s's hook", eid)
         env = dict(os.environ, CC_SESSION_ID=row["session_id"], CC_SESSION_CWD=row.get("cwd") or "",
-                   CC_SESSION_TITLE=title or "", CC_EVICT_OUTCOME=outcome)
+                   CC_SESSION_TITLE=title or "", CC_EVICT_OUTCOME=outcome, CC_EVICT_REASON=reason or "")
         if self.on_evict is not None:
             out = self.on_evict(exe, env)
             done()
@@ -2506,13 +2521,15 @@ class Daemon(object):
             row = ledger.get(self.conn, sid)
             return await self.title_tab(row, req.get("ts")) if row else "unknown session"
         free = await self.off(procs.free_pct)
-        if kind == "close":
-            # `children close` waits CLOSE_REQUEST_TTL_S at most and cancels after that: a close
-            # that runs later (the CLI was killed, the daemon was down) ends a session nobody is
-            # waiting to close
+        if kind in ("close", "restart"):
+            # `children close` and `restart` wait CLOSE_REQUEST_TTL_S at most and cancel after
+            # that: one that runs later (the CLI was killed, the daemon was down) ends a session
+            # nobody is waiting on
             ts = req.get("ts") or 0
             if ts < self.started_at or time.time() - ts > CLOSE_REQUEST_TTL_S:
                 return "expired"
+        if kind == "restart":
+            return await self.restart(sid, free)
         if kind in ("hibernate", "close"):
             row = ledger.get(self.conn, sid)
             if not row:
@@ -2540,6 +2557,24 @@ class Daemon(object):
             res = [await self.wake(r) for r in rows]
             return "woke %d (limit %d)" % (res.count("resumed"), limit)
         return "unknown request kind"
+
+    async def restart(self, sid, free):
+        """A fresh claude process for an idle session: hibernate it under the close guards (no
+        link needed), then wake it in the background. A hibernated one is only woken."""
+        row = ledger.get(self.conn, sid)
+        if not row:
+            return "unknown session"
+        if row.get("state") == HIBERNATED:
+            res = await self.wake(row, select=False)
+            return "woke" if res == "resumed" else res
+        self.kept_why.pop(sid, None)
+        out = await self.pick_and_evict(free, rows=[row], explicit="restart", reason="restart")
+        why = self.kept_why.pop(sid, None)
+        if out not in ("term", "killed"):
+            return out or ("kept: %s" % why if why else "kept (see log)")
+        row = ledger.get(self.conn, sid)
+        res = await self.wake(row, select=False) if row else "unknown session"
+        return "restarted" if res == "resumed" else "hibernated; wake: %s" % res
 
     async def title_tab(self, row, requested_at=None):
         """Name a restored typed tab "[zz] <title>" while its row is hibernated and the tab

@@ -279,6 +279,11 @@ def cmd_wake(cfg, a):
     return _request(cfg, "wake-all" if a.all else "wake", a.sid)
 
 
+def cmd_restart(cfg, a):
+    from . import restart
+    return restart.main(cfg, a)
+
+
 def cmd_peer(cfg, a):
     from . import peer
     return peer.cmd(cfg, _open(cfg, readonly=True), a, writer=lambda: _open(cfg))
@@ -717,6 +722,9 @@ def build_parser():
     p = sub.add_parser("wake", help="ask the daemon to resume a hibernated session")
     p.add_argument("sid", nargs="?")
     p.add_argument("--all", action="store_true")
+    p = sub.add_parser("restart", help="end an idle session's claude and resume it fresh in its tab")
+    from . import restart
+    restart.add_arguments(p)
     p = sub.add_parser("peer", help="the live name to message a session by; wakes it if hibernated")
     from . import peer
     peer.add_arguments(p)
@@ -763,7 +771,7 @@ def build_parser():
 
 
 COMMANDS = {"state": cmd_state, "status": cmd_status, "hibernate": cmd_hibernate,
-            "wake": cmd_wake, "peer": cmd_peer, "replies": cmd_replies, "pending": cmd_pending,
+            "wake": cmd_wake, "restart": cmd_restart, "peer": cmd_peer, "replies": cmd_replies, "pending": cmd_pending,
             "children": cmd_children, "parent": cmd_parent,
             "holds": cmd_holds,
             "restore": cmd_restore, "tabs": cmd_tabs, "import-legacy": cmd_import_legacy,
