@@ -46,6 +46,22 @@ def find_proc(start_pid=None):
             "interactive": procs.interactive_of(pid, info["command"])}
 
 
+def same_proc(row, event, ppid=None):
+    """True when the prompt hook can skip the two `ps` runs of find_proc because the ledger
+    already names the claude process that fired it (they were most of the hook's time, and on an
+    overloaded machine they ran past the hook timeout, which the owner sees as an error). The
+    hook's parent is claude itself: the `sh -c` in between execs its only command.
+
+    Only UserPromptSubmit skips. cc-resume's claim_resume writes pid and pid_start but not tty or
+    interactive, so when the SessionStart after it is lost, the next lookup is what repairs the
+    row: a `resuming` row is looked up at once, any other at this turn's Stop, before the session
+    is idle and the daemon may act on its identity."""
+    from . import ledger
+    return bool(event == "UserPromptSubmit" and row and row.get("pid_start") is not None
+                and not row.get("ended_at") and row.get("state") != ledger.RESUMING
+                and row.get("pid") == (os.getppid() if ppid is None else ppid))
+
+
 class HookTimeout(BaseException):
     """SIGTERM reached the hook: Claude Code kills a hook that outlives its timeout. A
     BaseException, so no `except Exception` on the way (config.load has one) can swallow it."""
@@ -103,9 +119,11 @@ def _hook_main(event, stdin, proc_finder, now, out=None):
         if not sid:
             raise ValueError("hook payload has no session_id")
         from . import ledger
-        proc = (proc_finder or find_proc)()
         conn = ledger.connect(cfg.path("db"))
         try:
+            m = marker_path(cfg, sid)  # a failed hook (a lost SessionStart too): look again
+            known = not (m and os.path.exists(m)) and same_proc(ledger.get(conn, sid), event)
+            proc = None if known else (proc_finder or find_proc)()
             ledger.apply_event(conn, event, payload, proc, now, projects=cfg.path("claude_projects"))
             if event == "UserPromptSubmit":
                 try:

@@ -31,6 +31,62 @@ class HookCli(TempEnv):
         self.assertEqual(cli.hook_main("UserPromptSubmit", payload(), lambda: dict(PROC)), 0)
         self.assertEqual(ledger.state_of(self.conn, "abc-1"), "busy")
 
+    def test_known_process_skips_the_ps_lookup(self):
+        calls = []
+
+        def finder():
+            calls.append(1)
+            return dict(PROC, pid=os.getppid(), pid_start=1700000000)
+
+        cli.hook_main("SessionStart", payload(source="startup"), finder)
+        self.assertEqual(len(calls), 1)
+        cli.hook_main("UserPromptSubmit", payload(), finder)
+        self.assertEqual(len(calls), 1)  # same parent process: no lookup
+        row = ledger.get(self.conn, "abc-1")
+        self.assertEqual((row["pid"], row["pid_start"], row["tty"], row["interactive"], row["state"]),
+                         (os.getppid(), 1700000000, "ttys004", 1, "busy"))
+        cli.hook_main("Stop", payload(), finder)
+        cli.hook_main("SessionStart", payload(source="resume"), finder)
+        self.assertEqual(len(calls), 3)  # every other event looks
+        m = cli.marker_path(self.cfg, "abc-1")
+        os.makedirs(os.path.dirname(m), exist_ok=True)
+        open(m, "w").close()
+        cli.hook_main("UserPromptSubmit", payload(), finder)
+        self.assertEqual(len(calls), 4)  # an earlier hook of this session failed: look again
+        self.assertFalse(os.path.exists(m))
+
+    def resume_with_lost_session_start(self, state=None):
+        """cc-resume claims the row from another tab and the SessionStart hook never lands."""
+        old = {"pid": 111, "pid_start": 1700000000, "tty": "ttys004", "interactive": False}
+        new = {"pid": os.getppid(), "pid_start": 1700000500, "tty": "ttys009", "interactive": True}
+        cli.hook_main("SessionStart", payload(source="startup"), lambda: dict(old))
+        self.conn.execute("UPDATE sessions SET state='hibernated' WHERE session_id='abc-1'")
+        ledger.claim_resume(self.conn, "abc-1", new["pid"], new["pid_start"])
+        if state:
+            self.conn.execute("UPDATE sessions SET state=? WHERE session_id='abc-1'", (state,))
+        self.seen = []
+        for ev in ("UserPromptSubmit", "Stop"):
+            cli.hook_main(ev, payload(), lambda: dict(new))
+            row = ledger.get(self.conn, "abc-1")
+            self.seen.append((ev, row["tty"], row["interactive"]))
+
+    def test_claimed_resume_without_session_start_heals_at_the_prompt(self):
+        self.resume_with_lost_session_start()
+        self.assertEqual(self.seen, [("UserPromptSubmit", "ttys009", 1), ("Stop", "ttys009", 1)])
+
+    def test_claimed_resume_already_expired_to_idle_heals_by_the_end_of_the_turn(self):
+        self.resume_with_lost_session_start(state="idle")
+        self.assertEqual(self.seen[-1], ("Stop", "ttys009", 1))
+
+    def test_other_or_unknown_process_is_looked_up(self):
+        row = {"pid": 7, "pid_start": 1, "ended_at": None, "state": "idle"}
+        up = "UserPromptSubmit"
+        self.assertTrue(cli.same_proc(row, up, ppid=7))
+        for r, ev, ppid in ((row, up, 8), (row, "SessionStart", 7), (row, "Stop", 7), (None, up, 7),
+                            (dict(row, pid_start=None), up, 7), (dict(row, ended_at=5), up, 7),
+                            (dict(row, pid=None), up, 7), (dict(row, state="resuming"), up, 7)):
+            self.assertFalse(cli.same_proc(r, ev, ppid=ppid), (r, ev, ppid))
+
     def test_hook_garbage_stdin_exits_zero_silently(self):
         for junk in (b"", b"not json", b"[1,2]", b'{"no_sid": 1}', b"\xff\xfe"):
             r = self.run_bin("hook", "Stop", stdin=junk)
