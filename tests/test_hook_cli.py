@@ -31,6 +31,32 @@ class HookCli(TempEnv):
         self.assertEqual(cli.hook_main("UserPromptSubmit", payload(), lambda: dict(PROC)), 0)
         self.assertEqual(ledger.state_of(self.conn, "abc-1"), "busy")
 
+    def test_known_process_skips_the_ps_lookup(self):
+        calls = []
+
+        def finder():
+            calls.append(1)
+            return dict(PROC, pid=os.getppid(), pid_start=1700000000)
+
+        cli.hook_main("SessionStart", payload(source="startup"), finder)
+        self.assertEqual(len(calls), 1)
+        cli.hook_main("UserPromptSubmit", payload(), finder)
+        cli.hook_main("Stop", payload(), finder)
+        self.assertEqual(len(calls), 1)  # same parent process: no lookup
+        row = ledger.get(self.conn, "abc-1")
+        self.assertEqual((row["pid"], row["pid_start"], row["tty"], row["interactive"], row["state"]),
+                         (os.getppid(), 1700000000, "ttys004", 1, "idle"))
+        cli.hook_main("SessionStart", payload(source="resume"), finder)
+        self.assertEqual(len(calls), 2)  # SessionStart always looks
+
+    def test_other_or_unknown_process_is_looked_up(self):
+        row = {"pid": 7, "pid_start": 1, "ended_at": None}
+        self.assertTrue(cli.same_proc(row, "Stop", ppid=7))
+        for r, ev, ppid in ((row, "Stop", 8), (row, "SessionStart", 7), (None, "Stop", 7),
+                            (dict(row, pid_start=None), "Stop", 7), (dict(row, ended_at=5), "Stop", 7),
+                            (dict(row, pid=None), "Stop", 7)):
+            self.assertFalse(cli.same_proc(r, ev, ppid=ppid), (r, ev, ppid))
+
     def test_hook_garbage_stdin_exits_zero_silently(self):
         for junk in (b"", b"not json", b"[1,2]", b'{"no_sid": 1}', b"\xff\xfe"):
             r = self.run_bin("hook", "Stop", stdin=junk)

@@ -46,6 +46,17 @@ def find_proc(start_pid=None):
             "interactive": procs.interactive_of(pid, info["command"])}
 
 
+def same_proc(row, event, ppid=None):
+    """True when the ledger already names the claude process that fired this hook, so the two
+    `ps` runs of find_proc can be skipped (they were most of the hook's time, and on an
+    overloaded machine they ran past the hook timeout). The hook's parent is claude itself: the
+    `sh -c` in between execs its only command. Any other parent falls back to find_proc.
+    SessionStart always looks: it is what stores pid, pid_start, tty and interactive."""
+    return bool(event != "SessionStart" and row and row.get("pid_start") is not None
+                and not row.get("ended_at")
+                and row.get("pid") == (os.getppid() if ppid is None else ppid))
+
+
 class HookTimeout(BaseException):
     """SIGTERM reached the hook: Claude Code kills a hook that outlives its timeout. A
     BaseException, so no `except Exception` on the way (config.load has one) can swallow it."""
@@ -103,9 +114,9 @@ def _hook_main(event, stdin, proc_finder, now, out=None):
         if not sid:
             raise ValueError("hook payload has no session_id")
         from . import ledger
-        proc = (proc_finder or find_proc)()
         conn = ledger.connect(cfg.path("db"))
         try:
+            proc = None if same_proc(ledger.get(conn, sid), event) else (proc_finder or find_proc)()
             ledger.apply_event(conn, event, payload, proc, now, projects=cfg.path("claude_projects"))
             if event == "UserPromptSubmit":
                 try:
