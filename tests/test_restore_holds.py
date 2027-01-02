@@ -206,6 +206,9 @@ class Holds(TempEnv):
             live.add("NEW-typed-tab")
             self.assertEqual(ledger.mark_restored(self.conn, sid, "NEW-typed-tab", "ttys099", now=now + 60), 1)
             self.assertEqual(run(now + 120), holds.HELD)
+            live.add("FOCUSED-tab")
+            ledger.set_focus(self.conn, sid, "FOCUSED-tab", now=now + 180)
+            self.assertEqual(run(now + 240), holds.HELD)
 
     def test_holds_uses_the_stored_tabs(self):
         now = time.time()

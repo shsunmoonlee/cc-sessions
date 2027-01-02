@@ -807,12 +807,6 @@ def sort_inputs(conn):
     return top, hash(tuple(tuple(r) for r in rows))
 
 
-def set_guid(conn, sid, guid):
-    with tx(conn):
-        conn.execute("UPDATE sessions SET iterm_guid=? WHERE session_id=? AND "
-                     "(iterm_guid IS NULL OR iterm_guid<>?)", (guid, sid, guid))
-
-
 # ------------------------------------------------------------------ parent and child links
 
 def ensure_family(conn):

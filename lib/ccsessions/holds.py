@@ -126,14 +126,14 @@ def holds(path, cfg, now=None, alive_fn=None, guids_fn=None):
         conn.close()
     except (LedgerError, Exception) as exc:
         return UNREADABLE, "ledger unreadable: %s" % exc
+    rows = [r for r in rows if path_matches(r.get("cwd"), w) or path_matches(r.get("launch_cwd"), w)]
+    changed = max([r.get(k) or 0.0 for r in rows for k in ROW_TIMES], default=0.0)
     if alive_fn is None:
         alive_fn = lambda r: procs.identity_alive(r.get("pid"), r.get("pid_start"))
     if guids_fn is None:
         from .restore import iterm_guids
         from .tabs import iterm_instance
         guids_fn = lambda: cached_guids(cfg, now, iterm_guids, iterm_instance, changed)
-    rows = [r for r in rows if path_matches(r.get("cwd"), w) or path_matches(r.get("launch_cwd"), w)]
-    changed = max([r.get(k) or 0.0 for r in rows for k in ROW_TIMES], default=0.0)
     cache = []
 
     def guids_once():
