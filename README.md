@@ -414,7 +414,8 @@ For a worktree sweeper: a session holds `W` when its cwd (or launch cwd) is `W` 
 `hibernate_keep_days` (60), or active within `session_age_days` (30), or a transcript for
 `W` changed within `session_age_days`. Past `hibernate_keep_days` an open tab still holds; the
 list of open tabs is asked from iTerm2 at most once per 10 minutes (`cc-sessions-open-tabs.json`
-beside the ledger), because asking takes seconds and a sweeper runs `holds` per worktree.
+beside the ledger), because asking takes seconds and a sweeper runs `holds` per worktree. It is
+asked again when a session for `W` changed after the list was taken.
 
 ## Configuration
 
