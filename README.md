@@ -412,7 +412,9 @@ git repo remains is still typed: cc-resume rebuilds the worktree.
 For a worktree sweeper: a session holds `W` when its cwd (or launch cwd) is `W` or under
 `W/` (a session in a parent directory does not), and it is alive, or hibernated within
 `hibernate_keep_days` (60), or active within `session_age_days` (30), or a transcript for
-`W` changed within `session_age_days`.
+`W` changed within `session_age_days`. Past `hibernate_keep_days` an open tab still holds; the
+list of open tabs is asked from iTerm2 at most once per 10 minutes (`cc-sessions-open-tabs.json`
+beside the ledger), because asking takes seconds and a sweeper runs `holds` per worktree.
 
 ## Configuration
 

@@ -7,14 +7,16 @@ A row matches W when its cwd or launch_cwd (both realpath'd) equals W or lies un
 W + "/". A session in a PARENT of W does not hold W.
 """
 import glob
+import json
 import os
 import re
 import time
 
-from . import PARKED_STATES, procs
+from . import PARKED_STATES, config, procs
 from .ledger import LedgerError, all_rows, connect
 
 HELD, FREE, UNREADABLE = 0, 1, 2
+GUIDS_TTL_S = 600
 
 
 def encode_project_dir(path):
@@ -70,6 +72,39 @@ def transcript_recent(path, cfg, now):
     return None
 
 
+def cached_guids(cfg, now, ask, instance_fn):
+    """The open-tab GUIDs, asked at most once per GUIDS_TTL_S across `holds` runs.
+
+    Asking iTerm2 takes seconds with a few hundred tabs, and a sweeper runs `holds` once per
+    worktree. Only a row parked longer than hibernate_keep_days is ever looked up here, so its
+    tab is older than any list: a list a few minutes old can name a tab that has closed since
+    (held a little longer), never miss one that is open. The list belongs to one iTerm2
+    process; None ("cannot ask") and an empty list are never stored, and any trouble with the
+    file falls back to asking.
+    """
+    inst = instance_fn()
+    if not inst:
+        return ask()
+    f = os.path.join(config.db_dir(cfg), "cc-sessions-open-tabs.json")
+    try:
+        with open(f) as fh:
+            d = json.load(fh)
+        if d["iterm"] == inst and 0 <= now - d["at"] <= GUIDS_TTL_S and d["guids"]:
+            return set(d["guids"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    live = ask()
+    if live and instance_fn() == inst:
+        tmp = "%s.%d" % (f, os.getpid())
+        try:
+            with open(tmp, "w") as fh:
+                json.dump({"at": now, "iterm": inst, "guids": sorted(live)}, fh)
+            os.replace(tmp, f)
+        except OSError:
+            pass
+    return live
+
+
 def holds(path, cfg, now=None, alive_fn=None, guids_fn=None):
     """(code, reason)."""
     now = time.time() if now is None else now
@@ -84,7 +119,8 @@ def holds(path, cfg, now=None, alive_fn=None, guids_fn=None):
         alive_fn = lambda r: procs.identity_alive(r.get("pid"), r.get("pid_start"))
     if guids_fn is None:
         from .restore import iterm_guids
-        guids_fn = iterm_guids
+        from .tabs import iterm_instance
+        guids_fn = lambda: cached_guids(cfg, now, iterm_guids, iterm_instance)
     cache = []
 
     def guids_once():
