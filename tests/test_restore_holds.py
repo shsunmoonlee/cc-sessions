@@ -1,5 +1,6 @@
 import os
 import time
+from unittest import mock
 
 from helpers import TempEnv
 
@@ -139,6 +140,89 @@ class Holds(TempEnv):
         self.assertEqual(self.h(self.w, guids=lambda: {"w0t0p0:ABCDEF12"})[0], holds.HELD)
         self.assertEqual(self.h(self.w, guids=lambda: {"w9t9p9:OTHER999"})[0], holds.FREE)
         self.assertEqual(self.h(self.w, guids=lambda: None)[0], holds.HELD)
+
+    def test_open_tabs_are_asked_once_per_ttl(self):
+        now, asked = time.time(), []
+        one, two = {"pid": 7, "start": 100}, {"pid": 8, "start": 200}
+        young = {"pid": 9, "start": now - holds.GUIDS_TTL_S}
+
+        def c(at, answer, inst=one, after=None, not_before=0.0):
+            seen = [inst, after or inst]
+
+            def ask():
+                asked.append(at)
+                return answer
+            return holds.cached_guids(self.cfg, at, ask, lambda: seen.pop(0) if len(seen) > 1 else seen[0],
+                                      not_before)
+
+        def asks(n):
+            self.assertEqual(len(asked), n)
+
+        # never stored: iTerm2 cannot be asked, an empty list, iTerm2 replaced while it answered,
+        # iTerm2 that started a moment ago
+        self.assertIsNone(c(now, None))
+        self.assertEqual(c(now, set()), set())
+        self.assertEqual(c(now, {"A"}, after=two), {"A"})
+        self.assertEqual(c(now, {"A"}, inst=young), {"A"})
+        self.assertEqual(c(now, {"B"}, inst=young), {"B"})
+        self.assertEqual(c(now, {"A", "B"}), {"A", "B"})
+        asks(6)
+        # stored: same iTerm2 inside the window
+        self.assertEqual(c(now + holds.GUIDS_TTL_S, {"Z"}, not_before=now - 1), {"A", "B"})
+        asks(6)
+        # a row changed when the list was taken, or later: asked again
+        self.assertEqual(c(now + 1, {"A", "B"}, not_before=now), {"A", "B"})
+        asks(7)
+        # asked again: past the window, a clock that went back, another iTerm2, none running
+        self.assertEqual(c(now + holds.GUIDS_TTL_S + 2, {"C"}), {"C"})
+        self.assertEqual(c(now - 5, {"D"}), {"D"})
+        self.assertEqual(c(now - 5, {"E"}, inst=two), {"E"})
+        self.assertIsNone(c(now - 5, None, inst=None))
+        asks(11)
+        # a broken file is asked around and replaced
+        f = os.path.join(os.path.dirname(self.cfg.path("db")), "cc-sessions-open-tabs.json")
+        for junk in ("{", "[]", '{"at": "x", "iterm": {"pid": 8, "start": 200}, "guids": ["Q"]}',
+                     '{"at": %r, "iterm": {"pid": 8, "start": 200}, "guids": "QR"}' % now):
+            with open(f, "w") as fh:
+                fh.write(junk)
+            self.assertEqual(c(now, {"F"}, inst=two), {"F"})
+            self.assertEqual(c(now, {"G"}, inst=two), {"F"})
+        asks(15)
+        # a write that fails leaves no temp file
+        with mock.patch.object(holds.os, "replace", side_effect=OSError):
+            self.assertEqual(c(now, {"H"}), {"H"})
+        self.assertEqual([n for n in os.listdir(os.path.dirname(f)) if "open-tabs.json." in n], [])
+
+    def test_restored_tab_is_seen_past_a_stored_list(self):
+        now = time.time()
+        sid = self.insert(cwd=self.w, state="hibernated", evicted_at=now - 400 * 86400, state_since=now - 400 * 86400,
+                          last_event_at=now - 400 * 86400, ended_at=None, iterm_guid="OLD-closed-tab")["session_id"]
+        from ccsessions import ledger, tabs
+        live = {"OTHER-tab"}
+        with mock.patch.object(restore, "iterm_guids", lambda: set(live)), \
+                mock.patch.object(tabs, "iterm_instance", lambda: {"pid": 7, "start": 100}):
+            run = lambda at: holds.holds(self.w, self.cfg, now=at, alive_fn=lambda r: False)[0]
+            self.assertEqual(run(now), holds.FREE)
+            live.add("NEW-typed-tab")
+            self.assertEqual(ledger.mark_restored(self.conn, sid, "NEW-typed-tab", "ttys099", now=now + 60), 1)
+            self.assertEqual(run(now + 120), holds.HELD)
+            live.add("FOCUSED-tab")
+            ledger.set_focus(self.conn, sid, "FOCUSED-tab", now=now + 180)
+            self.assertEqual(run(now + 240), holds.HELD)
+
+    def test_holds_uses_the_stored_tabs(self):
+        now = time.time()
+        self.insert(cwd=self.w, state="hibernated", evicted_at=now - 400 * 86400,
+                    last_event_at=now - 400 * 86400, ended_at=None, iterm_guid="w0t0p0:ABCDEF12")
+        from ccsessions import tabs
+        answers = [{"w0t0p0:ABCDEF12"}, {"w9t9p9:OTHER999"}]
+        with mock.patch.object(restore, "iterm_guids", lambda: answers.pop(0)), \
+                mock.patch.object(tabs, "iterm_instance", lambda: {"pid": 7, "start": 100}):
+            run = lambda at: holds.holds(self.w, self.cfg, now=at, alive_fn=lambda r: False)[0]
+            self.assertEqual(run(now), holds.HELD)
+            self.assertEqual(run(now + 60), holds.HELD)
+            self.assertEqual(len(answers), 1)
+            self.assertEqual(run(now + holds.GUIDS_TTL_S + 1), holds.FREE)
 
     def test_hibernated_no_guid_expires(self):
         now = time.time()

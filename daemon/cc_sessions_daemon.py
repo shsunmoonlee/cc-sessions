@@ -2238,6 +2238,7 @@ class Daemon(object):
 
         with ledger.tx(self.conn):
             if row["iterm_guid_now"]:
+                # no time stamped here: holds.cached_guids relies on the evicted_at that follows
                 self.conn.execute("UPDATE sessions SET iterm_guid=? WHERE session_id=?",
                                   (row["iterm_guid_now"], row["session_id"]))
         why = reason(row) if callable(reason) else reason
